@@ -8,3 +8,10 @@ dist/
 build/
 .venv/
 examples/samples/*.glb
+
+# Secrets / local env (audit L: prevent accidental commit)
+.env
+.env.*
+!.env.example
+*.pem
+*.key
