@@ -1,6 +1,7 @@
 # glbdiff
 
 [![CI](https://github.com/lunizura/glbdiff/actions/workflows/ci.yml/badge.svg)](https://github.com/lunizura/glbdiff/actions/workflows/ci.yml)
+[![Live Demo](https://img.shields.io/badge/Live%20Demo-HTML5%20Inspector-38bdf8)](https://lunizura.github.io/glbdiff/)
 [![Python](https://img.shields.io/badge/python-%3E%3D3.10-3776ab)](pyproject.toml)
 [![Dependencies](https://img.shields.io/badge/runtime%20dependencies-0-34d399)](pyproject.toml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
@@ -8,6 +9,14 @@
 Semantic diff tool, breaking-change detector, CI budget gate, Git `textconv` driver, BYOK PR summarizer, and offline dual-canvas 3D HTML diff inspector for Khronos glTF 2.0 (`.glb` and `.gltf`) assets.
 
 `dependencies = []` — 100% Python 3.10+ standard library at runtime.
+
+**[Launch Live Interactive HTML5 Demo ->](https://lunizura.github.io/glbdiff/)**
+
+<p align="center">
+  <a href="https://lunizura.github.io/glbdiff/">
+    <img src="docs/preview.png" alt="glbdiff Interactive HTML5 Inspector" width="100%">
+  </a>
+</p>
 
 ---
 
@@ -64,6 +73,8 @@ To Git, a `.glb` is an opaque binary blob (`Binary files a/hero.glb and b/hero.g
 ## 30-Second Quickstart
 
 ```bash
+pip install git+https://github.com/lunizura/glbdiff.git
+# Or install from a local clone:
 pip install -e .
 
 # Generate two sample rigged .glb assets in examples/samples/
@@ -139,3 +150,17 @@ glbdiff summary v1.glb v2.glb --provider gemini
 # OpenAI-compatible (default: gpt-4o-mini) or local Ollama (default: qwen2.5-coder:7b)
 glbdiff summary v1.glb v2.glb --provider ollama --model qwen2.5-coder:7b
 ```
+
+---
+
+## Part of the Binary, Reverse Engineering & 3D Toolkit
+
+| Tool | Focus | Live Demo |
+| :--- | :--- | :---: |
+| **`glbdiff`** | Semantic diff, CI budget gate & 3D HTML5 inspector for glTF/GLB assets | [Live Demo](https://lunizura.github.io/glbdiff/) |
+| [`patchradar`](https://github.com/lunizura/patchradar) | PE32+/ELF64 semantic binary patch differ, 1-day CVE triage & SARIF gate | [Live Demo](https://lunizura.github.io/patchradar/) |
+| [`wirespec`](https://github.com/lunizura/wirespec) | PCAP/PCAPNG protocol RE -> Wireshark Lua, Kaitai `.ksy` & C++20 dissectors | [Live Demo](https://lunizura.github.io/wirespec/) |
+| [`codecforge`](https://github.com/lunizura/codecforge) | Infer unknown binary formats -> round-trip-verified Python/C++20/Kaitai codecs | [Live Demo](https://lunizura.github.io/codecforge/) |
+| [`dllshim`](https://github.com/lunizura/dllshim) | NONAME/DATA-safe x64 Windows proxy DLLs & Win64 C++20 live JSONL API tracers | [Live Demo](https://lunizura.github.io/dllshim/) |
+| [`structforge`](https://github.com/lunizura/structforge) | PE64/ELF64 RTTI & VTable harvester, heap-dump struct recovery & C++20 SDKs | [Live Demo](https://lunizura.github.io/structforge/) |
+| [`sigforge`](https://github.com/lunizura/sigforge) | Compiler-resilient x86-64 AOB signature synthesis & AVX2 C++20 scanners | [Live Demo](https://lunizura.github.io/sigforge/) |
