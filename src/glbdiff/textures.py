@@ -62,3 +62,173 @@ def sniff_image_header(data: bytes) -> tuple[str, int | None, int | None]:
         return ("image/ktx2", w, h)
 
     return ("application/octet-stream", None, None)
+
+
+def estimate_vram_bytes(width: int | None, height: int | None) -> int | None:
+    """RGBA8 footprint with a full mip chain (4/3x), or None if dims unknown."""
+    if not width or not height or width < 0 or height < 0:
+        return None
+    if width > 65536 or height > 65536:
+        return None
+    return (width * height * 4 * 4) // 3
+
+
+def perceptual_hash(data: bytes, mime_type: str) -> str | None:
+    """64-bit average hash (16 hex chars) for decodable images, else None.
+
+    PNG is decoded with the standard library only (zlib inflate + unfilter),
+    bounded so a crafted header cannot force a huge allocation. Other
+    formats return None rather than a misleading byte-level hash.
+    """
+    if mime_type != "image/png":
+        return None
+    gray = _decode_png_gray(data)
+    if gray is None:
+        return None
+    width, height, pixels = gray
+    # Box-average down to 8x8.
+    cells: list[float] = []
+    for cy in range(8):
+        y0 = cy * height // 8
+        y1 = max(y0 + 1, (cy + 1) * height // 8)
+        for cx in range(8):
+            x0 = cx * width // 8
+            x1 = max(x0 + 1, (cx + 1) * width // 8)
+            total = 0
+            count = 0
+            for y in range(y0, min(y1, height)):
+                row = pixels[y * width : (y + 1) * width]
+                total += sum(row[x0:x1])
+                count += x1 - x0
+            cells.append(total / count if count else 0.0)
+    mean = sum(cells) / len(cells)
+    bits = 0
+    for i, value in enumerate(cells):
+        if value >= mean:
+            bits |= 1 << (63 - i)
+    return f"{bits:016x}"
+
+
+def hash_distance(a: str | None, b: str | None) -> int | None:
+    """Hamming distance between two perceptual hashes (0..64)."""
+    if not a or not b:
+        return None
+    try:
+        return bin(int(a, 16) ^ int(b, 16)).count("1")
+    except ValueError:
+        return None
+
+
+_MAX_PNG_PIXELS = 64 * 1024 * 1024
+
+
+def _decode_png_gray(data: bytes) -> tuple[int, int, bytes] | None:
+    """Decode a non-interlaced PNG to 8-bit grayscale. None if unsupported."""
+    import zlib
+
+    if len(data) < 8 or data[:8] != b"\x89PNG\r\n\x1a\n":
+        return None
+    pos = 8
+    width = height = 0
+    bit_depth = color_type = interlace = None
+    palette: bytes = b""
+    idat = bytearray()
+    while pos + 8 <= len(data):
+        length = struct.unpack_from(">I", data, pos)[0]
+        chunk_type = data[pos + 4 : pos + 8]
+        start = pos + 8
+        if length > len(data) or start + length > len(data):
+            return None
+        chunk = data[start : start + length]
+        if chunk_type == b"IHDR" and length >= 13:
+            width, height = struct.unpack_from(">II", chunk, 0)
+            bit_depth, color_type = chunk[8], chunk[9]
+            interlace = chunk[12]
+        elif chunk_type == b"PLTE":
+            palette = chunk
+        elif chunk_type == b"IDAT":
+            idat.extend(chunk)
+            if len(idat) > 256 * 1024 * 1024:
+                return None
+        elif chunk_type == b"IEND":
+            break
+        pos = start + length + 4  # skip CRC
+    if (
+        not width
+        or not height
+        or width * height > _MAX_PNG_PIXELS
+        or interlace != 0
+        or bit_depth not in (8, 16)
+        or color_type not in (0, 2, 3, 4, 6)
+        or not idat
+    ):
+        return None
+    channels = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}[color_type]
+    bytes_per_sample = 2 if bit_depth == 16 else 1
+    bpp = channels * bytes_per_sample
+    stride = width * bpp
+    try:
+        # Cap decompressed size to the exact expected scanline payload so a
+        # zip-bomb IDAT cannot expand unboundedly.
+        expected = (stride + 1) * height
+        raw = zlib.decompressobj().decompress(bytes(idat), expected + 1)
+        if len(raw) > expected:
+            return None
+    except zlib.error:
+        return None
+    if len(raw) < (stride + 1) * height:
+        return None
+    # Unfilter scanlines.
+    out_rows: list[bytes] = []
+    prev = bytearray(stride)
+    offset = 0
+    for _y in range(height):
+        filter_type = raw[offset]
+        offset += 1
+        row = bytearray(raw[offset : offset + stride])
+        offset += stride
+        if filter_type == 0:
+            pass
+        elif filter_type == 1:
+            for i in range(bpp, stride):
+                row[i] = (row[i] + row[i - bpp]) & 0xFF
+        elif filter_type == 2:
+            for i in range(stride):
+                row[i] = (row[i] + prev[i]) & 0xFF
+        elif filter_type == 3:
+            for i in range(stride):
+                left = row[i - bpp] if i >= bpp else 0
+                row[i] = (row[i] + ((left + prev[i]) >> 1)) & 0xFF
+        elif filter_type == 4:
+            for i in range(stride):
+                a = row[i - bpp] if i >= bpp else 0
+                b = prev[i]
+                c = prev[i - bpp] if i >= bpp else 0
+                p = a + b - c
+                pa, pb, pc = abs(p - a), abs(p - b), abs(p - c)
+                pred = a if (pa <= pb and pa <= pc) else (b if pb <= pc else c)
+                row[i] = (row[i] + pred) & 0xFF
+        else:
+            return None
+        out_rows.append(bytes(row))
+        prev = row
+    # Convert to grayscale (high byte for 16-bit; palette lookup for type 3).
+    gray = bytearray(width * height)
+    step = bpp
+    for y, row in enumerate(out_rows):
+        base = y * width
+        if color_type == 0 or color_type == 4:
+            for x in range(width):
+                gray[base + x] = row[x * step]
+        elif color_type == 3:
+            for x in range(width):
+                idx = row[x] * 3
+                if idx + 2 < len(palette):
+                    r, g, b = palette[idx], palette[idx + 1], palette[idx + 2]
+                    gray[base + x] = (r * 299 + g * 587 + b * 114) // 1000
+        else:
+            for x in range(width):
+                i = x * step
+                r, g, b = row[i], row[i + bytes_per_sample], row[i + 2 * bytes_per_sample]
+                gray[base + x] = (r * 299 + g * 587 + b * 114) // 1000
+    return width, height, bytes(gray)
