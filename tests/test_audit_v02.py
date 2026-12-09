@@ -487,3 +487,10 @@ def test_cross_check_pygltflib(tmp_path: Path) -> None:
         reference.meshes[0].primitives[0].attributes.POSITION
     ]
     assert asset.total_vertices == pos_accessor.count
+
+
+def test_cli_error_terminal_escape_sanitized(tmp_path, capsys) -> None:
+    rc = main(["diff", str(tmp_path / "nope\x1b[31m.glb"),
+               str(tmp_path / "also-nope.glb")])
+    assert rc == 2
+    assert "\x1b" not in capsys.readouterr().err

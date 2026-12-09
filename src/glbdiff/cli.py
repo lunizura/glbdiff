@@ -14,6 +14,7 @@ from glbdiff.llm_client import generate_pr_summary
 from glbdiff.parser import parse_asset
 from glbdiff.policy import PolicyConfig, evaluate_policy
 from glbdiff.report_html import generate_html_diff
+from glbdiff.sanitize import clean_text
 
 
 def _write_output(path_str: str, content: str, inputs: tuple[str, ...] = ()) -> None:
@@ -188,7 +189,7 @@ def _cmd_check(args: argparse.Namespace) -> int:
         if violations:
             print("\nPolicy Check: FAILED")
             for v in violations:
-                print(f"  - {v}")
+                print(f"  - {clean_text(v)}")
         else:
             print("\nPolicy Check: PASSED")
 
@@ -220,7 +221,7 @@ def _cmd_git_setup(args: argparse.Namespace) -> int:
             check=False,
         )
     except OSError as exc:
-        print(f"Error running git: {exc}", file=sys.stderr)
+        print(f"Error running git: {clean_text(exc)}", file=sys.stderr)
         return 2
 
     if res.returncode != 0 or not res.stdout.strip():
@@ -254,10 +255,10 @@ def _cmd_git_setup(args: argparse.Namespace) -> int:
         check=False,
     )
     if cfg.returncode != 0:
-        print(f"Error setting git config: {cfg.stderr.strip()}", file=sys.stderr)
+        print(f"Error setting git config: {clean_text(cfg.stderr.strip())}", file=sys.stderr)
         return 2
 
-    print(f"Configured {gitattributes} and git diff.glb.textconv='glbdiff textconv'.")
+    print(f"Configured {clean_text(gitattributes)} and git diff.glb.textconv='glbdiff textconv'.")
     return 0
 
 
@@ -267,7 +268,7 @@ def _cmd_html(args: argparse.Namespace) -> int:
     report = diff_assets(old_asset, new_asset, profile=args.profile)
     html_doc = generate_html_diff(report)
     _write_output(args.output, html_doc, inputs=(args.old, args.new))
-    print(f"Wrote 3D HTML diff report to {args.output}")
+    print(f"Wrote 3D HTML diff report to {clean_text(args.output)}")
     return 0
 
 
@@ -314,7 +315,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         parser.print_help()
         return 2
     except (GlbDiffError, OSError) as exc:
-        print(f"Error: {exc}", file=sys.stderr)
+        print(f"Error: {clean_text(exc)}", file=sys.stderr)
         return 2
 
 
