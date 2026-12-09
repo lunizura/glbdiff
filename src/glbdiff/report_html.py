@@ -7,6 +7,9 @@ from pathlib import Path
 from typing import Any
 
 from glbdiff.models import AssetSummary, DiffReport
+from glbdiff.sanitize import clean_text
+
+_MAX_ROWS = 500
 
 
 def _safe_float(v: float) -> float:
@@ -41,7 +44,7 @@ def _build_scene_payload(
 ) -> dict[str, Any]:
     meshes_out: list[dict[str, Any]] = []
     for seg in asset.preview.mesh_segments:
-        name = str(seg.get("name", ""))
+        name = clean_text(seg.get("name", ""))
         if name in removed:
             status = "removed"
         elif name in added:
@@ -75,7 +78,7 @@ def _build_scene_payload(
         }
 
     return {
-        "path": asset.path,
+        "path": clean_text(asset.path),
         "meshes": meshes_out,
         "bones": bones_out,
         "world_aabb": aabb_out,
@@ -104,21 +107,26 @@ def generate_html_diff(report: DiffReport) -> str:
     tex_m = report.metrics["total_texture_bytes"]
     scale_str = f"{report.scale_ratio:.4f}x" if report.scale_ratio is not None else "n/a"
 
-    old_path_esc = html.escape(report.old_asset.path, quote=True)
-    new_path_esc = html.escape(report.new_asset.path, quote=True)
-    old_name_esc = html.escape(Path(report.old_asset.path).name or report.old_asset.path, quote=True)
-    new_name_esc = html.escape(Path(report.new_asset.path).name or report.new_asset.path, quote=True)
+    old_path_esc = html.escape(clean_text(report.old_asset.path), quote=True)
+    new_path_esc = html.escape(clean_text(report.new_asset.path), quote=True)
+    old_name_esc = html.escape(clean_text(Path(report.old_asset.path).name or report.old_asset.path), quote=True)
+    new_name_esc = html.escape(clean_text(Path(report.new_asset.path).name or report.new_asset.path), quote=True)
 
     findings_rows = []
-    for f in report.findings:
+    for f in report.findings[:_MAX_ROWS]:
         sev_cls = f.severity.lower()
         findings_rows.append(
             "<tr>"
             f"<td><span class='badge badge-{sev_cls}'>{html.escape(f.severity)}</span></td>"
             f"<td><code>{html.escape(f.code)}</code></td>"
-            f"<td><code>{html.escape(f.subject)}</code></td>"
-            f"<td>{html.escape(f.message)}</td>"
+            f"<td><code>{html.escape(clean_text(f.subject))}</code></td>"
+            f"<td>{html.escape(clean_text(f.message))}</td>"
             "</tr>"
+        )
+    if len(report.findings) > _MAX_ROWS:
+        findings_rows.append(
+            f"<tr><td colspan='4' class='muted'>... "
+            f"({len(report.findings) - _MAX_ROWS} more findings omitted)</td></tr>"
         )
     if not findings_rows:
         findings_rows.append(
@@ -138,7 +146,7 @@ def generate_html_diff(report: DiffReport) -> str:
             return f"<tr><td colspan='3' class='muted'>No {html.escape(kind)} present.</td></tr>"
         added_s, removed_s, modified_s = set(added), set(removed), set(modified)
         rows: list[str] = []
-        for name in all_names:
+        for name in all_names[:_MAX_ROWS]:
             if name in added_s:
                 status = "<span class='badge badge-added'>ADDED</span>"
             elif name in removed_s:
@@ -148,8 +156,14 @@ def generate_html_diff(report: DiffReport) -> str:
             else:
                 status = "<span class='badge badge-info'>UNCHANGED</span>"
             rows.append(
-                f"<tr><td>{html.escape(kind)}</td><td><code>{html.escape(name)}</code></td>"
+                f"<tr><td>{html.escape(kind)}</td>"
+                f"<td><code>{html.escape(clean_text(name))}</code></td>"
                 f"<td>{status}</td></tr>"
+            )
+        if len(all_names) > _MAX_ROWS:
+            rows.append(
+                f"<tr><td colspan='3' class='muted'>... "
+                f"({len(all_names) - _MAX_ROWS} more {html.escape(kind)} entries omitted)</td></tr>"
             )
         return "\n".join(rows)
 
@@ -179,8 +193,29 @@ def generate_html_diff(report: DiffReport) -> str:
                 report.modified_animations,
                 "Animation",
             ),
+            _diff_rows(
+                [n.name for n in report.old_asset.nodes],
+                [n.name for n in report.new_asset.nodes],
+                report.added_nodes,
+                report.removed_nodes,
+                report.modified_nodes,
+                "Node",
+            ),
+            _diff_rows(
+                [t.name for t in report.old_asset.textures],
+                [t.name for t in report.new_asset.textures],
+                report.added_textures,
+                report.removed_textures,
+                report.modified_textures,
+                "Texture",
+            ),
         ]
     )
+
+    semantic_rows = "".join(
+        f"<li>{html.escape(clean_text(entry))}</li>"
+        for entry in report.semantic_summary[:_MAX_ROWS]
+    ) or "<li class='muted'>No semantic changes detected.</li>"
 
     before_json = _safe_script_json(before_scene)
     after_json = _safe_script_json(after_scene)
@@ -195,6 +230,7 @@ def generate_html_diff(report: DiffReport) -> str:
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'" />
 <title>glbdiff 3D Inspector — {old_path_esc} vs {new_path_esc}</title>
 <style>
   :root {{
@@ -405,6 +441,13 @@ def generate_html_diff(report: DiffReport) -> str:
   </section>
 
   <section class="section">
+    <h2>Semantic Summary</h2>
+    <ul>
+      {semantic_rows}
+    </ul>
+  </section>
+
+  <section class="section">
     <h2>Diagnostics</h2>
     <table>
       <thead><tr><th>Severity</th><th>Code</th><th>Subject</th><th>Message</th></tr></thead>
@@ -415,7 +458,7 @@ def generate_html_diff(report: DiffReport) -> str:
   </section>
 
   <section class="section">
-    <h2>Scene Structure Diff (Meshes, Materials, Animations)</h2>
+    <h2>Scene Structure Diff (Meshes, Materials, Animations, Nodes, Textures)</h2>
     <table>
       <thead><tr><th>Kind</th><th>Name</th><th>Status</th></tr></thead>
       <tbody>

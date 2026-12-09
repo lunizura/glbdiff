@@ -16,10 +16,25 @@ from glbdiff.policy import PolicyConfig, evaluate_policy
 from glbdiff.report_html import generate_html_diff
 
 
-def _write_output(path_str: str, content: str) -> None:
+def _write_output(path_str: str, content: str, inputs: tuple[str, ...] = ()) -> None:
     out_path = Path(path_str)
+    resolved = out_path.resolve()
+    for input_path in inputs:
+        if resolved == Path(input_path).resolve():
+            raise GlbDiffError(
+                f"Refusing to overwrite input asset '{input_path}' with report output"
+            )
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(content, encoding="utf-8")
+
+
+def _add_profile(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--profile",
+        choices=["strict", "default", "lenient"],
+        default="default",
+        help="Tolerance profile (default: default).",
+    )
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -41,6 +56,14 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Output format (default: text).",
     )
     p_diff.add_argument("-o", "--output", default=None, help="Optional output file path.")
+    p_diff.add_argument(
+        "--fail-on",
+        choices=["never", "breaking", "warning", "any"],
+        default="never",
+        help="Exit 1 when findings/changes at or above this level exist "
+        "(default: never, like a plain diff report).",
+    )
+    _add_profile(p_diff)
 
     # 2. check
     p_check = sub.add_parser("check", help="Evaluate CI budgets and breaking-change policy gate.")
@@ -60,7 +83,14 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Do not fail CI gate on BREAKING diagnostics.",
     )
+    p_check.add_argument("--max-texture-bytes", type=int, default=None,
+                         help="Max absolute embedded texture payload bytes.")
+    p_check.add_argument("--max-vram-bytes", type=int, default=None,
+                         help="Max absolute estimated texture VRAM bytes.")
+    p_check.add_argument("--max-vertices", type=int, default=None,
+                         help="Max absolute vertex count.")
     p_check.add_argument("--json", action="store_true", help="Print machine-readable JSON result.")
+    _add_profile(p_check)
 
     # 3. textconv
     p_tc = sub.add_parser("textconv", help="Print canonical deterministic text summary for Git.")
@@ -85,6 +115,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_html.add_argument("old", help="Path to baseline .glb/.gltf file.")
     p_html.add_argument("new", help="Path to updated .glb/.gltf file.")
     p_html.add_argument("-o", "--output", required=True, help="Output HTML report path.")
+    _add_profile(p_html)
 
     # 6. summary
     p_sum = sub.add_parser("summary", help="Generate Markdown PR review summary.")
@@ -98,6 +129,7 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     p_sum.add_argument("--model", default=None, help="Override provider model name.")
     p_sum.add_argument("-o", "--output", default=None, help="Optional output Markdown path.")
+    _add_profile(p_sum)
 
     return parser
 
@@ -105,19 +137,25 @@ def _build_parser() -> argparse.ArgumentParser:
 def _cmd_diff(args: argparse.Namespace) -> int:
     old_asset = parse_asset(args.old)
     new_asset = parse_asset(args.new)
-    report = diff_assets(old_asset, new_asset)
+    report = diff_assets(old_asset, new_asset, profile=args.profile)
 
     if args.format == "json":
-        rendered = json.dumps(report.to_dict(), indent=2)
+        rendered = json.dumps(report.to_dict(), indent=2, allow_nan=False)
     elif args.format == "markdown":
         rendered = report.to_markdown()
     else:
         rendered = report.to_terminal_text()
 
     if args.output:
-        _write_output(args.output, rendered + "\n")
+        _write_output(args.output, rendered + "\n", inputs=(args.old, args.new))
     else:
         print(rendered)
+    if args.fail_on == "breaking" and report.has_breaking:
+        return 1
+    if args.fail_on == "warning" and (report.has_breaking or report.has_warnings):
+        return 1
+    if args.fail_on == "any" and report.has_changes:
+        return 1
     return 0
 
 
@@ -129,10 +167,13 @@ def _cmd_check(args: argparse.Namespace) -> int:
         max_file_size_increase_pct=args.max_size_pct,
         max_triangles_abs=args.max_tris,
         max_file_size_bytes_abs=args.max_bytes,
+        max_texture_bytes_abs=args.max_texture_bytes,
+        max_texture_vram_bytes_abs=args.max_vram_bytes,
+        max_vertices_abs=args.max_vertices,
     )
     old_asset = parse_asset(args.old)
     new_asset = parse_asset(args.new)
-    report = diff_assets(old_asset, new_asset)
+    report = diff_assets(old_asset, new_asset, profile=args.profile)
     violations = evaluate_policy(report, policy)
 
     if args.json:
@@ -141,7 +182,7 @@ def _cmd_check(args: argparse.Namespace) -> int:
             "violations": violations,
             "report": report.to_dict(),
         }
-        print(json.dumps(payload, indent=2))
+        print(json.dumps(payload, indent=2, allow_nan=False))
     else:
         print(report.to_terminal_text())
         if violations:
@@ -188,6 +229,12 @@ def _cmd_git_setup(args: argparse.Namespace) -> int:
 
     repo_root = Path(res.stdout.strip())
     gitattributes = repo_root / ".gitattributes"
+    if gitattributes.is_symlink():
+        print(
+            "Error: .gitattributes is a symlink; refusing to write through it.",
+            file=sys.stderr,
+        )
+        return 2
     existing_text = (
         gitattributes.read_text(encoding="utf-8") if gitattributes.exists() else ""
     )
@@ -217,9 +264,9 @@ def _cmd_git_setup(args: argparse.Namespace) -> int:
 def _cmd_html(args: argparse.Namespace) -> int:
     old_asset = parse_asset(args.old)
     new_asset = parse_asset(args.new)
-    report = diff_assets(old_asset, new_asset)
+    report = diff_assets(old_asset, new_asset, profile=args.profile)
     html_doc = generate_html_diff(report)
-    _write_output(args.output, html_doc)
+    _write_output(args.output, html_doc, inputs=(args.old, args.new))
     print(f"Wrote 3D HTML diff report to {args.output}")
     return 0
 
@@ -227,10 +274,10 @@ def _cmd_html(args: argparse.Namespace) -> int:
 def _cmd_summary(args: argparse.Namespace) -> int:
     old_asset = parse_asset(args.old)
     new_asset = parse_asset(args.new)
-    report = diff_assets(old_asset, new_asset)
+    report = diff_assets(old_asset, new_asset, profile=args.profile)
     md = generate_pr_summary(report, provider_name=args.provider, model=args.model)
     if args.output:
-        _write_output(args.output, md + "\n")
+        _write_output(args.output, md + "\n", inputs=(args.old, args.new))
     else:
         print(md)
     return 0
