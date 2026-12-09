@@ -4,12 +4,34 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "glbdiff"
-version = "0.1.0"
+version = "0.2.0"
 description = "Zero-dependency semantic diff tool, breaking-change detector, CI budget gate, and 3D HTML diff inspector for glTF 2.0 (.glb/.gltf) assets."
 readme = "README.md"
 license = "MIT"
+license-files = ["LICENSE"]
 requires-python = ">=3.10"
 dependencies = []
+keywords = ["gltf", "glb", "diff", "3d", "ci", "gamedev", "khronos"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Multimedia :: Graphics :: 3D Modeling",
+    "Topic :: Software Development :: Version Control :: Git",
+    "Typing :: Typed",
+]
+
+[project.urls]
+Homepage = "https://github.com/lunizura/glbdiff"
+Repository = "https://github.com/lunizura/glbdiff"
+"Live Demo" = "https://lunizura.github.io/glbdiff/"
+Issues = "https://github.com/lunizura/glbdiff/issues"
 
 [project.optional-dependencies]
 dev = [
@@ -25,6 +47,9 @@ package-dir = { "" = "src" }
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+glbdiff = ["py.typed"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

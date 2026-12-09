@@ -32,7 +32,7 @@ def clean_text(value: object, *, max_len: int = 512) -> str:
         if unicodedata.category(ch) == "Cf" and code not in (0x200C, 0x200D):
             continue
         out.append(ch)
-    cleaned = "".join(out)
+    cleaned = "".join(out).replace("`", "'")
     if len(cleaned) > max_len:
         cleaned = cleaned[: max_len - 1] + "…"
     return cleaned

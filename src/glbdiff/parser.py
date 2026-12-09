@@ -533,7 +533,6 @@ class _AccessorReader:
     def fetch(self, idx: int, element: int) -> tuple[float | int, ...]:
         """Random-access one element (sparse overrides applied by caller
         when fetching many; here they are resolved directly)."""
-        acc = self.accessors[idx]
         overrides = self._sparse_overrides(idx)
         if element in overrides:
             return overrides[element]

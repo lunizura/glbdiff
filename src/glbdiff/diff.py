@@ -235,6 +235,28 @@ def diff_assets(
         if not math.isfinite(scale_ratio):
             scale_ratio = None
 
+    # Name-independent node identity, so a renamed node/mesh does not break
+    # rename detection for the animations and nodes that reference it.
+    def node_identity(asset: AssetSummary, node: NodeSummary) -> str:
+        mesh_key = node.mesh_name
+        if node.mesh_name is not None:
+            for mesh in asset.meshes:
+                if mesh.name == node.mesh_name:
+                    mesh_key = mesh.fingerprint.split("|")[0]
+                    break
+        return repr(
+            (
+                mesh_key,
+                node.skin_name,
+                len(node.children),
+                tuple(round(v, 3) for v in node.world_translation),
+                tuple(round(v, 3) for v in node.world_scale),
+            )
+        )
+
+    old_node_identity = {n.name: node_identity(old, n) for n in old.nodes}
+    new_node_identity = {n.name: node_identity(new, n) for n in new.nodes}
+
     # --- Meshes (+ rename detection) ---
     old_meshes = {m.name: m for m in old.meshes}
     new_meshes = {m.name: m for m in new.meshes}
@@ -308,12 +330,17 @@ def diff_assets(
     old_anims = {a.name: a for a in old.animations}
     new_anims = {a.name: a for a in new.animations}
 
-    def animation_key(anim: AnimationSummary) -> str:
+    def animation_key(anim: AnimationSummary, identity: dict[str, str]) -> str:
         return repr(
             (
                 round(anim.duration_sec, 4),
                 sorted(
-                    (c.target_node or "", c.path, c.keyframe_count, c.value_hash or "")
+                    (
+                        # Resolve the target through node identity so a
+                        # renamed target node still matches.
+                        identity.get(c.target_node or "", c.target_node or ""),
+                        c.path, c.keyframe_count, c.value_hash or "",
+                    )
                     for c in anim.channels
                 ),
             )
@@ -323,8 +350,8 @@ def diff_assets(
     removed_animations = sorted(old_anims.keys() - new_anims.keys())
     renamed_animations = _match_renames(
         removed_animations, added_animations,
-        {n: animation_key(old_anims[n]) for n in removed_animations},
-        {n: animation_key(new_anims[n]) for n in added_animations},
+        {n: animation_key(old_anims[n], old_node_identity) for n in removed_animations},
+        {n: animation_key(new_anims[n], new_node_identity) for n in added_animations},
     )
     added_animations = [n for n in added_animations if n not in {p[1] for p in renamed_animations}]
     removed_animations = [
@@ -353,21 +380,15 @@ def diff_assets(
         j.name for s in new.skins for j in s.joints
     }
 
-    def node_key(node: NodeSummary) -> str:
-        return repr(
-            (
-                node.mesh_name, node.skin_name, node.parent_name,
-                tuple(sorted(node.children)),
-                tuple(round(v, 3) for v in node.world_translation),
-            )
-        )
+    def node_key(node: NodeSummary, identity: dict[str, str]) -> str:
+        return repr((identity.get(node.name), node.parent_name))
 
     added_nodes = sorted(new_nodes.keys() - old_nodes.keys())
     removed_nodes = sorted(old_nodes.keys() - new_nodes.keys())
     renamed_nodes = _match_renames(
         removed_nodes, added_nodes,
-        {n: node_key(old_nodes[n]) for n in removed_nodes},
-        {n: node_key(new_nodes[n]) for n in added_nodes},
+        {n: node_key(old_nodes[n], old_node_identity) for n in removed_nodes},
+        {n: node_key(new_nodes[n], new_node_identity) for n in added_nodes},
     )
     added_nodes = [n for n in added_nodes if n not in {p[1] for p in renamed_nodes}]
     removed_nodes = [n for n in removed_nodes if n not in {p[0] for p in renamed_nodes}]
@@ -432,8 +453,8 @@ def diff_assets(
             changed = True
             severity = (
                 "WARNING"
-                if worst_scale >= options.scale_warning_ratio
-                or worst_scale <= 1.0 / options.scale_warning_ratio
+                if worst_scale > options.scale_warning_ratio
+                or worst_scale < 1.0 / options.scale_warning_ratio
                 else "INFO"
             )
             add(

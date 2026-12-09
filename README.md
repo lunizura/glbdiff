@@ -31,7 +31,7 @@ To Git, a `.glb` is an opaque binary blob (`Binary files a/hero.glb and b/hero.g
 - **Switched a material from `OPAQUE` to `BLEND`** (causing alpha-sorting regressions).
 - **Spiked triangle counts or embedded texture VRAM** past your runtime budget.
 
-`glbdiff` parses the binary GLB chunks, interleaved `byteStride` vertex buffers, node transform hierarchy, skins, animations, and embedded PNG/JPEG/WebP/KTX2 image headers directly in pure Python.
+`glbdiff` parses the binary GLB chunks, interleaved `byteStride` vertex buffers, sparse accessors, node transform hierarchy, skins, animations, and embedded PNG/JPEG/WebP/KTX2 image headers directly in pure Python. It recognises renamed meshes/clips/nodes (instead of reporting a breaking removal), moved/scaled/rotated nodes, edited keyframes, swapped material textures (sha256 + perceptual hash, so a re-encode is not flagged as an art change), and prints a plain-language semantic summary. A 100 MB GLB parses in about a second.
 
 ---
 
@@ -46,6 +46,7 @@ To Git, a `.glb` is an opaque binary blob (`Binary files a/hero.glb and b/hero.g
 | `glbdiff.policy` | CI budget gate evaluator (triangle/size deltas, absolute caps, strict warning/breaking gates) |
 | `glbdiff.report_html` | Zero-CDN standalone dark-mode HTML5 viewer with synchronized dual-canvas 3D orbit/zoom |
 | `glbdiff.llm_client` | Offline heuristic PR summary + zero-SDK HTTP clients for Gemini Interactions (`2026-05-20`), OpenAI, and Ollama |
+| `glbdiff.sanitize` | Terminal-escape / Markdown injection stripping for untrusted asset names |
 | `glbdiff.cli` | 6 subcommands: `diff`, `check`, `textconv`, `git-setup`, `html`, `summary` |
 
 ---
@@ -67,6 +68,17 @@ To Git, a `.glb` is an opaque binary blob (`Binary files a/hero.glb and b/hero.g
 | `TRIANGLE_SPIKE` | `WARNING` | Total triangles increased by `> 20.0%` |
 | `TEXTURE_MEMORY_SPIKE` | `WARNING` | Embedded texture bytes increased by `> 25.0%` |
 | `ASSET_OPTIMIZED` | `INFO` | Triangles or file size decreased by `>= 5.0%` with zero `BREAKING` findings |
+| `MESH_RENAMED` / `ANIMATION_CLIP_RENAMED` / `NODE_RENAMED` | `WARNING` (`BREAKING` in strict) | Same geometry/channels/transform under a new name |
+| `NODE_MOVED` / `NODE_SCALED` / `NODE_ROTATED` | `INFO`–`WARNING` | Node world transform changed beyond tolerance |
+| `ANIMATION_CHANNEL_REMOVED` / `..._RETARGETED` | `WARNING` | Clip lost a channel or it now drives a different node |
+| `ANIMATION_KEYFRAMES_EDITED` | `INFO` | Keyframe values changed with same count/duration |
+| `TEXTURE_CHANGED` / `TEXTURE_REENCODED` | `WARNING` / `INFO` | Image changed visually vs bytes-only re-encode (perceptual hash) |
+| `MATERIAL_TEXTURE_REMOVED` | `WARNING` | Material lost a texture slot (e.g. normal map) |
+| `SKELETON_JOINT_ORDER_CHANGED` / `SKELETON_BIND_POSE_CHANGED` | `WARNING` | Joint order or inverse bind matrices changed |
+| `MORPH_TARGET_REMOVED` | `BREAKING` | Named morph target removed |
+| `EXTENSION_REQUIRED_ADDED` | `INFO`–`WARNING` | New required glTF extension (warning if unsupported) |
+
+Tolerance profiles (`--profile strict|default|lenient`) tune rename severity, move/scale/duration tolerances and spike thresholds.
 
 ---
 
@@ -85,6 +97,9 @@ glbdiff diff examples/samples/character_v1.glb examples/samples/character_v2.glb
 
 # 2. CI budget gate (exit 0 = pass, 1 = policy fail, 2 = parse/config error)
 glbdiff check examples/samples/character_v1.glb examples/samples/character_v2.glb --max-tri-pct 15
+
+# 2b. Or gate directly on the diff (exit 1 on breaking/warning/any change)
+glbdiff diff examples/samples/character_v1.glb examples/samples/character_v2.glb --fail-on breaking --profile strict
 
 # 3. Synchronized dual-canvas 3D HTML diff inspector (zero CDN, works offline)
 glbdiff html examples/samples/character_v1.glb examples/samples/character_v2.glb -o diff_report.html
@@ -132,6 +147,8 @@ Exit codes for `glbdiff check`:
 - `0`: All policy checks passed.
 - `1`: One or more policy violations (breaking changes or budget exceeded).
 - `2`: Invalid GLB/glTF input, path-traversal error, or invalid threshold configuration.
+
+Percentage budgets also fail when the baseline is zero (0 → 100k triangles is not "n/a"). Additional caps: `--max-texture-bytes`, `--max-vram-bytes`, `--max-vertices`.
 
 ---
 
