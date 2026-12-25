@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import hashlib
+import json
 import math
 from dataclasses import dataclass, field
 from typing import Any, Literal
@@ -72,10 +74,14 @@ class MeshSummary:
     is_meshopt_compressed: bool = False
     morph_targets: list[MorphTargetSummary] = field(default_factory=list)
     primitive_modes: list[int] = field(default_factory=list)
-    # Geometry fingerprint (counts + attributes + rounded AABB + sampled
+    # Geometry fingerprint (counts + attributes + rounded AABB +
     # position/index hashes). Lets the differ recognise a renamed mesh
     # instead of reporting a breaking removal plus an unrelated addition.
     fingerprint: str = ""
+    # Content hash per vertex attribute, plus INDICES and morph deltas that
+    # MorphTargetSummary.position_hash does not cover. Data that cannot be
+    # decoded (Draco/meshopt, skipped external buffers) has no entry.
+    data_hashes: dict[str, str] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -91,6 +97,7 @@ class MeshSummary:
             "is_meshopt_compressed": self.is_meshopt_compressed,
             "primitive_modes": list(self.primitive_modes),
             "fingerprint": self.fingerprint,
+            "data_hashes": dict(self.data_hashes),
             "local_aabb": self.local_aabb.to_dict() if self.local_aabb is not None else None,
         }
 
@@ -323,6 +330,9 @@ class AssetSummary:
     nodes: list[NodeSummary] = field(default_factory=list)
     total_texture_vram_bytes: int = 0
     camera_count: int = 0
+    # Triangles drawn by the default scene: a mesh counts once per node (and
+    # per GPU instance) using it. total_triangles counts stored geometry.
+    drawn_triangles: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -340,6 +350,7 @@ class AssetSummary:
             "total_primitives": self.total_primitives,
             "total_vertices": self.total_vertices,
             "total_triangles": self.total_triangles,
+            "drawn_triangles": self.drawn_triangles,
             "total_texture_bytes": self.total_texture_bytes,
             "total_texture_vram_bytes": self.total_texture_vram_bytes,
             "world_aabb": self.world_aabb.to_dict() if self.world_aabb is not None else None,
@@ -366,6 +377,7 @@ class AssetSummary:
             f"primitives: {self.total_primitives}",
             f"vertices: {self.total_vertices}",
             f"triangles: {self.total_triangles}",
+            f"drawn_triangles: {self.drawn_triangles}",
             f"texture_bytes: {self.total_texture_bytes}",
             f"texture_vram_bytes: {self.total_texture_vram_bytes}",
         ]
@@ -381,21 +393,30 @@ class AssetSummary:
         else:
             lines.append("world_aabb: (none)")
 
-        def capped(items: list[Any]) -> tuple[list[Any], int]:
-            return items[:_MAX_RENDER_ROWS], max(0, len(items) - _MAX_RENDER_ROWS)
+        def capped(items: list[Any]) -> tuple[list[Any], str]:
+            """Rows to show, plus a note whose digest still changes when an
+            omitted row does (otherwise git diff would hide that edit)."""
+            rest = items[_MAX_RENDER_ROWS:]
+            if not rest:
+                return items, ""
+            digest = hashlib.sha256(
+                json.dumps([item.to_dict() for item in rest], sort_keys=True).encode()
+            ).hexdigest()
+            return items[:_MAX_RENDER_ROWS], f"omitted, data={digest[:12]}"
 
         lines.append(f"[nodes ({len(self.nodes)})]")
         shown, hidden = capped(sorted(self.nodes, key=lambda item: item.name))
         for node in shown:
             wt = ",".join(f"{v:.4f}" for v in node.world_translation)
             ws = ",".join(f"{v:.4f}" for v in node.world_scale)
+            rot = ",".join(f"{v:.4f}" for v in node.rotation)
             lines.append(
                 f"  - {clean_text(node.name)}: parent={clean_text(node.parent_name or '<root>')} "
                 f"mesh={clean_text(node.mesh_name or '-')} skin={clean_text(node.skin_name or '-')} "
-                f"world_pos=({wt}) world_scale=({ws})"
+                f"world_pos=({wt}) world_scale=({ws}) rotation=({rot})"
             )
         if hidden:
-            lines.append(f"  ... ({hidden} more nodes omitted)")
+            lines.append(f"  ... (more nodes {hidden})")
 
         lines.append(f"[meshes ({len(self.meshes)})]")
         shown, hidden = capped(sorted(self.meshes, key=lambda item: item.name))
@@ -409,13 +430,23 @@ class AssetSummary:
                 + (f" morph_names=[{morph_names}]" if morph_names else "")
                 + f" mats=[{mats}] draco={m.is_draco_compressed} meshopt={m.is_meshopt_compressed}"
             )
+            hashes = [f"{clean_text(k)}={v[:12]}" for k, v in sorted(m.data_hashes.items())]
+            if hashes:
+                lines.append(f"      data {' '.join(hashes)}")
+            for target in m.morph_targets[:_MAX_RENDER_ROWS]:
+                if target.position_hash:
+                    lines.append(
+                        f"      morph {clean_text(target.name)} data={target.position_hash[:12]}"
+                    )
         if hidden:
-            lines.append(f"  ... ({hidden} more meshes omitted)")
+            lines.append(f"  ... (more meshes {hidden})")
 
         lines.append(f"[materials ({len(self.materials)})]")
         shown, hidden = capped(sorted(self.materials, key=lambda item: item.name))
         for mat in shown:
             bc = ",".join(f"{c:.3f}" for c in mat.base_color)
+            em = ",".join(f"{c:.3f}" for c in mat.emissive_factor)
+            exts = ",".join(clean_text(e) for e in mat.extensions)
             slots = ",".join(
                 f"{clean_text(slot)}={clean_text(tex)}"
                 for slot, tex in sorted(mat.texture_slots.items())
@@ -424,10 +455,12 @@ class AssetSummary:
                 f"  - {clean_text(mat.name)}: alpha={clean_text(mat.alpha_mode)} "
                 f"double_sided={mat.double_sided} metallic={mat.metallic_factor:.3f} "
                 f"roughness={mat.roughness_factor:.3f} base_color=({bc}) "
+                f"emissive=({em}) alpha_cutoff={mat.alpha_cutoff:.3f} "
                 f"textures={mat.texture_count}" + (f" slots=[{slots}]" if slots else "")
+                + (f" extensions=[{exts}]" if exts else "")
             )
         if hidden:
-            lines.append(f"  ... ({hidden} more materials omitted)")
+            lines.append(f"  ... (more materials {hidden})")
 
         lines.append(f"[textures ({len(self.textures)})]")
         shown, hidden = capped(sorted(self.textures, key=lambda item: item.index))
@@ -439,7 +472,7 @@ class AssetSummary:
                 f"dims={dims} bytes={tex.byte_length}{sha}"
             )
         if hidden:
-            lines.append(f"  ... ({hidden} more textures omitted)")
+            lines.append(f"  ... (more textures {hidden})")
 
         lines.append(f"[skins ({len(self.skins)})]")
         shown, hidden = capped(sorted(self.skins, key=lambda item: item.name))
@@ -448,17 +481,17 @@ class AssetSummary:
                 f"  - {clean_text(skin.name)}: joints={skin.joint_count} "
                 f"ibm={skin.has_inverse_bind_matrices} "
                 f"skeleton={clean_text(skin.skeleton_name or '-')}"
+                + (f" ibm_data={skin.inverse_bind_hash[:12]}" if skin.inverse_bind_hash else "")
             )
-            joints_shown, joints_hidden = capped(
-                sorted(skin.joints, key=lambda item: item.name)
-            )
+            # Skin order, not name order: JOINTS_0 indexes into this list.
+            joints_shown, joints_hidden = capped(skin.joints)
             for j in joints_shown:
                 parent = j.parent_name if j.parent_name is not None else "<root>"
                 lines.append(f"      joint {clean_text(j.name)} <- {clean_text(parent)}")
             if joints_hidden:
-                lines.append(f"      ... ({joints_hidden} more joints omitted)")
+                lines.append(f"      ... (more joints {joints_hidden})")
         if hidden:
-            lines.append(f"  ... ({hidden} more skins omitted)")
+            lines.append(f"  ... (more skins {hidden})")
 
         lines.append(f"[animations ({len(self.animations)})]")
         shown, hidden = capped(sorted(self.animations, key=lambda item: item.name))
@@ -474,11 +507,12 @@ class AssetSummary:
                 lines.append(
                     f"      channel {clean_text(ch.target_node or '?')}.{clean_text(ch.path)} "
                     f"{clean_text(ch.interpolation)} keys={ch.keyframe_count}"
+                    + (f" data={ch.value_hash[:12]}" if ch.value_hash else "")
                 )
             if chans_hidden:
-                lines.append(f"      ... ({chans_hidden} more channels omitted)")
+                lines.append(f"      ... (more channels {chans_hidden})")
         if hidden:
-            lines.append(f"  ... ({hidden} more animations omitted)")
+            lines.append(f"  ... (more animations {hidden})")
 
         return "\n".join(lines) + "\n"
 

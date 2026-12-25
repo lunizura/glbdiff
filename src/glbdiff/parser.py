@@ -299,8 +299,11 @@ class _AccessorReader:
         doc: dict[str, Any],
         buffers: list[bytes],
         warnings: list[str],
+        unloaded_buffers: frozenset[int] = frozenset(),
     ) -> None:
         self.buffers = buffers
+        self._unloaded_buffers = unloaded_buffers
+        self._hash_cache: dict[int, str] = {}
         self.warnings = warnings
         self.buffer_views = _dict_list(doc.get("bufferViews"), "bufferViews")
         self.accessors = _dict_list(doc.get("accessors"), "accessors")
@@ -333,7 +336,11 @@ class _AccessorReader:
             # For EXT_meshopt_compression the view's byteLength is the
             # *decoded* length and may exceed the fallback buffer; the
             # compressed payload is never read as if it were raw vertices.
-            if not meshopt and byte_offset + byte_length > len(buffers[buf_idx]):
+            if (
+                not meshopt
+                and buf_idx not in unloaded_buffers
+                and byte_offset + byte_length > len(buffers[buf_idx])
+            ):
                 raise _fail(
                     f"bufferViews[{idx}] (offset {byte_offset}, length {byte_length}) "
                     f"exceeds buffer {buf_idx} ({len(buffers[buf_idx])} bytes)"
@@ -429,6 +436,23 @@ class _AccessorReader:
     def is_meshopt(self, idx: int) -> bool:
         bv_idx = self.accessors[idx]["_bv"]
         return bv_idx is not None and self._bv_meshopt[bv_idx]
+
+    def is_unloaded(self, idx: int) -> bool:
+        """True when any data the accessor needs is in a skipped buffer."""
+        if not self._unloaded_buffers:
+            return False
+        acc = self.accessors[idx]
+        views = [acc["_bv"]]
+        if acc["_sparse"]:
+            views += [acc["_sparse"]["indices_bv"], acc["_sparse"]["values_bv"]]
+        return any(
+            bv is not None and self.buffer_views[bv]["_buffer"] in self._unloaded_buffers
+            for bv in views
+        )
+
+    def is_unreadable(self, idx: int) -> bool:
+        """True when element values cannot be decoded (compressed/skipped)."""
+        return self.is_meshopt(idx) or self.is_unloaded(idx)
 
     def _span(self, idx: int) -> tuple[bytes, int, int, int] | None:
         """(buffer, start, stride, elem_size) or None for bufferless."""
@@ -577,9 +601,16 @@ class _AccessorReader:
             )
         return self.fetch_many(idx, list(range(acc["_count"])))
 
-    def hash_accessor(self, idx: int, *, sample_bytes: int = 1 << 20) -> str:
-        """Content hash of the logical accessor data (sampled windows for
-        very large buffers so diffing stays fast)."""
+    def hash_accessor(self, idx: int) -> str:
+        """Content hash of every element in the accessor.
+
+        Never sampled: a skipped element would be a silently missed edit.
+        Interleaved data is packed first, so the hash depends on the values
+        and not on the buffer layout.
+        """
+        cached = self._hash_cache.get(idx)
+        if cached is not None:
+            return cached
         acc = self.accessors[idx]
         digest = hashlib.sha256()
         digest.update(
@@ -594,25 +625,22 @@ class _AccessorReader:
             count = acc["_count"]
             total = (count - 1) * stride + elem_size if count else 0
             if stride == elem_size:
-                if total <= sample_bytes * 3:
-                    digest.update(buf[start : start + total])
-                else:
-                    digest.update(buf[start : start + sample_bytes])
-                    mid = start + total // 2 - sample_bytes // 2
-                    digest.update(buf[mid : mid + sample_bytes])
-                    digest.update(buf[start + total - sample_bytes : start + total])
+                digest.update(memoryview(buf)[start : start + total])
+            elif start + total <= len(buf):
+                packed = bytearray(count * elem_size)
+                for byte in range(elem_size):
+                    packed[byte::elem_size] = buf[start + byte : start + total : stride]
+                digest.update(packed)
             else:
-                # Strided: hash a bounded sample of elements.
-                step = max(1, count // 4096)
-                for element in range(0, count, step):
-                    digest.update(
-                        buf[start + element * stride : start + element * stride + elem_size]
-                    )
+                # Meshopt fallback views may extend past the real buffer.
+                digest.update(memoryview(buf)[start : start + total])
         overrides = self._sparse_overrides(idx)
         for target in sorted(overrides):
             digest.update(struct.pack("<I", target))
             digest.update(repr(overrides[target]).encode())
-        return digest.hexdigest()
+        result = digest.hexdigest()
+        self._hash_cache[idx] = result
+        return result
 
     def declared_aabb(self, idx: int) -> AABB | None:
         acc = self.accessors[idx]
@@ -905,6 +933,21 @@ def _node_local_matrix(
     )
 
 
+def _instance_count(node_def: dict[str, Any], accessors: list[Any], node_idx: int) -> int:
+    """How many times a node draws its mesh (EXT_mesh_gpu_instancing aware)."""
+    where = f"nodes[{node_idx}].extensions"
+    instancing = _as_dict(node_def.get("extensions"), where).get("EXT_mesh_gpu_instancing")
+    if instancing is None:
+        return 1
+    where += ".EXT_mesh_gpu_instancing"
+    attributes = _as_dict(_as_dict(instancing, where).get("attributes"), f"{where}.attributes")
+    counts = [
+        accessors[_index(acc_idx, len(accessors), f"{where}.attributes.{name}")]["_count"]
+        for name, acc_idx in attributes.items()
+    ]
+    return min(counts) if counts else 1
+
+
 def _reject_json_constant(value: str) -> Any:
     raise _fail(f"Invalid JSON constant {value!r} in glTF document")
 
@@ -926,7 +969,14 @@ def parse_asset(
     path: str | Path,
     max_wireframe_edges_per_mesh: int = 800,
     max_file_bytes: int = MAX_FILE_BYTES,
+    load_external: bool = True,
 ) -> AssetSummary:
+    """Parse a .glb/.gltf asset.
+
+    With ``load_external=False`` external buffers and images are never
+    opened: counts and declared bounds are still reported, and a warning
+    names each skipped resource.
+    """
     p = Path(path)
     try:
         file_size = p.stat().st_size
@@ -1029,6 +1079,7 @@ def parse_asset(
 
     base_dir = p.parent.resolve()
     buffers: list[bytes] = []
+    unloaded_buffers: set[int] = set()
     total_buffer_bytes = 0
     for idx, buf_def in enumerate(_dict_list(doc.get("buffers"), "buffers")):
         if "byteLength" not in buf_def:
@@ -1054,6 +1105,13 @@ def parse_asset(
             if len(data) < byte_len:
                 raise _fail(f"Data-URI buffer {idx} shorter than declared byteLength")
             buffers.append(data[:byte_len])
+        elif isinstance(uri, str) and not load_external:
+            warn(
+                f"External buffer '{uri}' not loaded; "
+                "counts and declared bounds only"
+            )
+            unloaded_buffers.add(idx)
+            buffers.append(b"")
         elif isinstance(uri, str):
             data = _read_external(base_dir, uri, limit=byte_len, what="buffer")
             if len(data) < byte_len:
@@ -1062,7 +1120,7 @@ def parse_asset(
         else:
             raise _fail(f"Invalid buffer URI type at index {idx}")
 
-    reader = _AccessorReader(doc, buffers, warnings)
+    reader = _AccessorReader(doc, buffers, warnings, frozenset(unloaded_buffers))
     accessors = reader.accessors
 
     # --- Textures / images (before materials, which reference them) ---
@@ -1085,6 +1143,9 @@ def parse_asset(
         if isinstance(uri, str):
             if uri.startswith("data:"):
                 return _decode_data_uri(uri, MAX_IMAGE_BYTES)
+            if not load_external:
+                warn(f"External image '{uri}' not loaded")
+                return b""
             return _read_external(base_dir, uri, limit=None, what="image")
         if uri is not None:
             raise _fail(f"images[{img_idx}].uri must be a string")
@@ -1273,6 +1334,7 @@ def parse_asset(
         prim_aabbs: list[AABB] = []
         prim_modes: list[int] = []
         fingerprint_parts: list[str] = []
+        data_parts: dict[str, list[str]] = {}
         # First pass: validate primitives and gather counts so the
         # wireframe budget can be shared proportionally.
         prim_infos: list[dict[str, Any]] = []
@@ -1326,9 +1388,14 @@ def parse_asset(
                             acc_idx, len(accessors), f"{where}.targets[{t_idx}].{attr_name}"
                         )
                         morph_attr_sets[t_idx].add(str(attr_name))
+                        if reader.is_unreadable(acc_idx):
+                            continue
                         if attr_name == "POSITION" and morph_hashes[t_idx] is None:
-                            if not reader.is_meshopt(acc_idx):
-                                morph_hashes[t_idx] = reader.hash_accessor(acc_idx)
+                            morph_hashes[t_idx] = reader.hash_accessor(acc_idx)
+                        else:
+                            data_parts.setdefault(f"morph {t_idx} {attr_name}", []).append(
+                                f"{p_idx}:{reader.hash_accessor(acc_idx)}"
+                            )
 
             pos_idx = attrs.get("POSITION")
             prim_vcount = 0
@@ -1361,6 +1428,18 @@ def parse_asset(
                     prim_meshopt = True
             if prim_meshopt:
                 is_meshopt = True
+            prim_unloaded = any(
+                reader.is_unloaded(i) for i in (pos_idx, indices_idx) if i is not None
+            )
+            if not prim_draco:
+                hashed = dict(attrs)
+                if indices_idx is not None:
+                    hashed["INDICES"] = indices_idx
+                for data_name, acc_idx in hashed.items():
+                    if not reader.is_unreadable(acc_idx):
+                        data_parts.setdefault(data_name, []).append(
+                            f"{p_idx}:{reader.hash_accessor(acc_idx)}"
+                        )
             tri_count = _triangle_count(elem_count, mode)
             m_verts += prim_vcount
             m_tris += tri_count
@@ -1373,7 +1452,7 @@ def parse_asset(
                     "vcount": prim_vcount,
                     "elem_count": elem_count,
                     "tri_count": tri_count,
-                    "compressed": prim_draco or prim_meshopt,
+                    "unreadable": prim_draco or prim_meshopt or prim_unloaded,
                 }
             )
 
@@ -1382,14 +1461,14 @@ def parse_asset(
         for info in prim_infos:
             pos_idx = info["pos_idx"]
             if pos_idx is not None:
-                if info["compressed"]:
+                if info["unreadable"]:
                     declared = reader.declared_aabb(pos_idx)
                     if declared is not None:
                         prim_aabbs.append(declared)
                     else:
                         warn(
-                            f"Mesh '{mesh_names[m_idx]}' is compressed and its "
-                            "POSITION accessor declares no min/max; bounds unknown"
+                            f"Mesh '{mesh_names[m_idx]}' vertex data is not readable and "
+                            "its POSITION accessor declares no min/max; bounds unknown"
                         )
                 else:
                     computed = reader.vec3_aabb(pos_idx)
@@ -1405,8 +1484,9 @@ def parse_asset(
                                 f"Mesh '{mesh_names[m_idx]}' POSITION accessor "
                                 "min/max disagree with the actual vertex data"
                             )
+                if not reader.is_unloaded(pos_idx):
                     fingerprint_parts.append(reader.hash_accessor(pos_idx)[:16])
-                if info["indices_idx"] is not None and not info["compressed"]:
+                if info["indices_idx"] is not None and not info["unreadable"]:
                     fingerprint_parts.append(
                         reader.hash_accessor(info["indices_idx"])[:16]
                     )
@@ -1419,7 +1499,7 @@ def parse_asset(
 
             if (
                 pos_idx is not None
-                and not info["compressed"]
+                and not info["unreadable"]
                 and max_wireframe_edges_per_mesh > 0
                 and info["tri_count"] > 0
             ):
@@ -1490,6 +1570,10 @@ def parse_asset(
                 morph_targets=morph_targets,
                 primitive_modes=prim_modes,
                 fingerprint=structural + "|" + ".".join(fingerprint_parts),
+                data_hashes={
+                    data_name: hashlib.sha256("|".join(parts).encode()).hexdigest()
+                    for data_name, parts in sorted(data_parts.items())
+                },
             )
         )
 
@@ -1575,6 +1659,7 @@ def parse_asset(
     world_aabbs: list[AABB] = []
     mesh_segments: list[dict[str, Any]] = []
     total_segment_edges = 0
+    drawn_triangles = 0
     for node_idx in visit_order:
         if node_idx not in in_scene:
             continue
@@ -1582,6 +1667,9 @@ def parse_asset(
         if mesh_ref is None:
             continue
         m_summary = meshes[mesh_ref]
+        drawn_triangles += m_summary.triangle_count * _instance_count(
+            nodes_raw[node_idx], accessors, node_idx
+        )
         world_mat = world_matrices[node_idx]
         if m_summary.local_aabb is not None:
             world_aabbs.append(transform_aabb(world_mat, m_summary.local_aabb))
@@ -1636,7 +1724,7 @@ def parse_asset(
                     f"skins[{s_idx}] has {len(joint_indices)} joints but "
                     f"{ibm_acc['_count']} inverse bind matrices"
                 )
-            if not reader.is_meshopt(ibm_idx):
+            if not reader.is_unreadable(ibm_idx):
                 ibm_hash = reader.hash_accessor(ibm_idx)
         joints: list[JointInfo] = []
         for j_idx in joint_indices:
@@ -1732,9 +1820,9 @@ def parse_asset(
                 samp_duration = in_acc["_max"][0]
                 if samp_duration < 0:
                     raise _fail(f"{where}.input max time is negative")
-            elif reader.is_meshopt(in_idx):
+            elif reader.is_unreadable(in_idx):
                 samp_duration = 0.0
-                warn(f"Animation '{anim_names[a_idx]}' sampler input is compressed "
+                warn(f"Animation '{anim_names[a_idx]}' sampler input is not readable "
                      "and declares no max; duration unknown")
             else:
                 samp_duration = reader.scalar_max(in_idx)
@@ -1790,7 +1878,7 @@ def parse_asset(
                     duration_sec=info["duration"],
                     value_hash=(
                         None
-                        if reader.is_meshopt(info["output"])
+                        if reader.is_unreadable(info["output"])
                         else reader.hash_accessor(info["output"])
                     ),
                 )
@@ -1818,6 +1906,7 @@ def parse_asset(
         total_primitives=total_primitives,
         total_vertices=total_vertices,
         total_triangles=total_triangles,
+        drawn_triangles=drawn_triangles,
         total_texture_bytes=total_texture_bytes,
         world_aabb=world_aabb,
         meshes=meshes,

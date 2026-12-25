@@ -1,5 +1,28 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- Edits to UVs, normals, tangents, vertex colours, skin weights/joints and
+  morph deltas that keep the same counts were reported as "no changes". They
+  now produce `MESH_DATA_CHANGED` (`INFO`, or `WARNING` with
+  `--profile strict`). Hashes cover every element instead of a sample.
+- `git diff` showed nothing for some edits that `glbdiff diff` detects. The
+  `textconv` output now includes content hashes, node rotation, joint order,
+  and emissive/alpha-cutoff values.
+- `git diff` aborted on `.gltf` files with an external `.bin` or images.
+  `textconv` no longer opens external files: it reports counts and declared
+  bounds, and names each skipped file.
+- Triangle budgets and `TRIANGLE_SPIKE` ignored meshes drawn by many nodes or
+  GPU instances. `drawn_triangles` is now reported beside `total_triangles`,
+  and `--max-tris` / `--max-tri-pct` fail when either exceeds the limit.
+- Tests failed to import when another installed package was named `tests`.
+
+### Known limits
+
+- Draco and meshopt data is not decoded, so edits inside it are not itemised.
+
 ## 0.2.0 — 2026-12-12
 
 Audit + overkill release. See `AUDIT.md` for the full findings list.
