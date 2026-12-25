@@ -1,0 +1,63 @@
+name: glbdiff
+description: Check the 3D models (.glb/.gltf) changed in a pull request and comment with what changed.
+author: lunizura
+branding:
+  icon: box
+  color: blue
+
+inputs:
+  max-tris:
+    description: Maximum triangles per model, stored or drawn.
+  max-tri-pct:
+    description: Maximum triangle increase in percent.
+  max-bytes:
+    description: Maximum file size in bytes, including the .bin and images of a .gltf.
+  max-size-pct:
+    description: Maximum file size increase in percent.
+  max-vertices:
+    description: Maximum vertices per model.
+  max-texture-bytes:
+    description: Maximum texture payload in bytes.
+  max-vram-bytes:
+    description: Maximum estimated texture memory in bytes.
+  allow-breaking:
+    description: Set to true to pass despite breaking changes.
+    default: "false"
+  fail-on-warning:
+    description: Set to true to fail on warnings too.
+    default: "false"
+  profile:
+    description: Severity profile, default or strict.
+    default: default
+  base:
+    description: Git revision to compare against. Defaults to the pull request base, or the previous push.
+  comment:
+    description: Set to false to skip the pull request comment.
+    default: "true"
+  token:
+    description: Token used for the comment. Needs pull-requests write access.
+    default: ${{ github.token }}
+
+runs:
+  using: composite
+  steps:
+    - name: Check changed 3D models
+      shell: bash
+      env:
+        GLBDIFF_MAX_TRIS: ${{ inputs.max-tris }}
+        GLBDIFF_MAX_TRI_PCT: ${{ inputs.max-tri-pct }}
+        GLBDIFF_MAX_BYTES: ${{ inputs.max-bytes }}
+        GLBDIFF_MAX_SIZE_PCT: ${{ inputs.max-size-pct }}
+        GLBDIFF_MAX_VERTICES: ${{ inputs.max-vertices }}
+        GLBDIFF_MAX_TEXTURE_BYTES: ${{ inputs.max-texture-bytes }}
+        GLBDIFF_MAX_VRAM_BYTES: ${{ inputs.max-vram-bytes }}
+        GLBDIFF_ALLOW_BREAKING: ${{ inputs.allow-breaking }}
+        GLBDIFF_FAIL_ON_WARNING: ${{ inputs.fail-on-warning }}
+        GLBDIFF_PROFILE: ${{ inputs.profile }}
+        GLBDIFF_BASE: ${{ inputs.base }}
+        GLBDIFF_COMMENT: ${{ inputs.comment }}
+        GLBDIFF_TOKEN: ${{ inputs.token }}
+      # -I keeps Python from importing modules out of the checked-out pull request.
+      run: |
+        python="$(command -v python3 || command -v python)"
+        "$python" -I -c 'import sys; sys.path.insert(0, sys.argv[1]); from glbdiff.action import main; sys.exit(main())' "$GITHUB_ACTION_PATH/src"

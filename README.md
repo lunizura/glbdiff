@@ -66,7 +66,7 @@ To Git, a `.glb` is an opaque binary blob (`Binary files a/hero.glb and b/hero.g
 | `MESH_REMOVED` | `BREAKING` | Named mesh removed from asset |
 | `MATERIAL_ALPHA_MODE_CHANGED` | `WARNING` | Matching material changed `alphaMode` (e.g. `OPAQUE` -> `BLEND`) |
 | `TRIANGLE_SPIKE` | `WARNING` | Stored or drawn triangles increased by `> 20.0%` |
-| `MESH_DATA_CHANGED` | `INFO` (`WARNING` in strict) | Vertex attributes, indices or morph deltas edited with the same counts |
+| `MESH_DATA_CHANGED` | `INFO` (`WARNING` in strict) | Vertex attributes, indices or morph deltas edited with the same triangle count (rounding in normals is ignored) |
 | `TEXTURE_MEMORY_SPIKE` | `WARNING` | Embedded texture bytes increased by `> 25.0%` |
 | `ASSET_OPTIMIZED` | `INFO` | Triangles or file size decreased by `>= 5.0%` with zero `BREAKING` findings |
 | `MESH_RENAMED` / `ANIMATION_CLIP_RENAMED` / `NODE_RENAMED` | `WARNING` (`BREAKING` in strict) | Same geometry/channels/transform under a new name |
@@ -153,20 +153,44 @@ If the old version does not contain the file, glbdiff exits with `2`. Add `--all
 
 ---
 
-## GitHub Actions CI Budget Gate
+## GitHub Action
+
+Checks every model changed in a pull request and keeps one comment up to date with what changed:
 
 ```yaml
-- uses: actions/checkout@v4
-  with:
-    fetch-depth: 0   # the base branch must be available to compare against
-    lfs: true        # only if you store models in Git LFS
-- name: Check 3D asset budgets
-  run: |
-    # With LFS, first run: git lfs fetch origin main
-    glbdiff check origin/main:assets/hero.glb assets/hero.glb --allow-new \
-      --max-tri-pct 10 \
-      --max-size-pct 15 \
-      --max-tris 50000
+name: 3D models
+on: pull_request
+
+permissions:
+  contents: read
+  pull-requests: write   # for the comment
+
+jobs:
+  glbdiff:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          lfs: true      # only if you store models in Git LFS
+      - uses: lunizura/glbdiff@v0.3.0
+        with:
+          max-tris: 50000
+          max-tri-pct: 10
+          max-size-pct: 15
+```
+
+All limits are optional and match the `glbdiff check` options; see [action.yml](action.yml) for the full list. Breaking changes fail the job unless `allow-breaking` is `true`. New models only need to meet the absolute limits. A `.gltf` is also checked when only its `.bin` or an image changed.
+
+Pull requests from forks get a read-only token, so they have no comment; the report is still in the job summary. On `push`, the action compares with the previous push.
+
+## CI Budget Gate for a Single File
+
+```bash
+# The checkout needs 'fetch-depth: 0'. With LFS, first run: git lfs fetch origin main
+glbdiff check origin/main:assets/hero.glb assets/hero.glb --allow-new \
+  --max-tri-pct 10 \
+  --max-size-pct 15 \
+  --max-tris 50000
 ```
 
 Exit codes for `glbdiff check`:

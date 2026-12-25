@@ -2,7 +2,13 @@
 
 ## Unreleased
 
+## 0.3.0 — 2026-12-25
+
 ### Added
+
+- GitHub Action (`uses: lunizura/glbdiff@v0.3.0`): finds the models changed in
+  a pull request or push, checks each against its base version, and reports in
+  the job summary and one pull request comment that is updated on each run.
 
 - Compare Git versions directly: `diff`, `check`, `html` and `summary` accept
   `REV:path` (for example `HEAD~1:models/hero.glb`) for either asset. A
@@ -16,7 +22,17 @@
 - A Git LFS pointer is now named as such, with the command that downloads the
   file, instead of "Invalid GLB magic header". `textconv` prints the pointer,
   so `git diff` no longer aborts on it.
-
+- Loading a model decoded every PNG in pure Python, taking 5 seconds or more
+  with 1024x1024 textures. Only textures that changed are decoded now, up to a
+  limit per comparison. `perceptual_hash` is therefore `null` in JSON output
+  for textures that did not need it.
+- Re-exporting an unchanged model from Blender reported `NORMAL` edits on
+  nearly every mesh. Rounding differences up to 0.002 in normals and tangents
+  are now ignored.
+- An export that also changed the vertex count hid UV, colour and skin edits,
+  and turned a renamed mesh into a breaking `MESH_REMOVED`.
+- The size of a `.gltf` left out its `.bin` and images, so size budgets missed
+  their growth.
 - Edits to UVs, normals, tangents, vertex colours, skin weights/joints and
   morph deltas that keep the same counts were reported as "no changes". They
   now produce `MESH_DATA_CHANGED` (`INFO`, or `WARNING` with

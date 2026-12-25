@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "glbdiff"
-version = "0.2.0"
+version = "0.3.0"
 description = "Zero-dependency semantic diff tool, breaking-change detector, CI budget gate, and 3D HTML diff inspector for glTF 2.0 (.glb/.gltf) assets."
 readme = "README.md"
 license = "MIT"

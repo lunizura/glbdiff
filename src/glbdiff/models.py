@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+from collections.abc import Callable
 import json
 import math
 from dataclasses import dataclass, field
@@ -61,6 +62,15 @@ class MorphTargetSummary:
 
 
 @dataclass
+class PackedData:
+    """Raw little-endian elements of one accessor, without padding."""
+
+    raw: bytes
+    element_size: int
+    is_float: bool
+
+
+@dataclass
 class MeshSummary:
     name: str
     primitive_count: int
@@ -82,6 +92,11 @@ class MeshSummary:
     # MorphTargetSummary.position_hash does not cover. Data that cannot be
     # decoded (Draco/meshopt, skipped external buffers) has no entry.
     data_hashes: dict[str, str] = field(default_factory=dict)
+    # Reads one data_hashes entry back for a closer look at what changed:
+    # one PackedData per primitive, or None if it cannot be read plainly.
+    read_data: Callable[[str], list[PackedData] | None] | None = field(
+        default=None, repr=False, compare=False
+    )
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -145,10 +160,14 @@ class TextureSummary:
     width: int | None
     height: int | None
     sha256: str | None = None
-    # 64-bit average (perceptual) hash as 16 hex chars, when decodable.
+    # 64-bit average (perceptual) hash as 16 hex chars. Decoding pixels in
+    # pure Python takes seconds, so the differ fills this in only for
+    # textures whose bytes changed.
     perceptual_hash: str | None = None
     # Estimated GPU footprint: RGBA8 + full mip chain (4/3x), if dims known.
     vram_bytes: int | None = None
+    # Source bytes of a PNG, kept for that deferred comparison.
+    png_data: bytes = field(default=b"", repr=False, compare=False)
 
     def to_dict(self) -> dict[str, Any]:
         return {
