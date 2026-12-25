@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import struct
+import zlib
+from dataclasses import dataclass
 
 
 def sniff_image_header(data: bytes) -> tuple[str, int | None, int | None]:
@@ -120,18 +122,30 @@ def hash_distance(a: str | None, b: str | None) -> int | None:
 
 
 _MAX_PNG_PIXELS = 64 * 1024 * 1024
+_PNG_CHANNELS = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}
 
 
-def _decode_png_gray(data: bytes) -> tuple[int, int, bytes] | None:
-    """Decode a non-interlaced PNG to 8-bit grayscale. None if unsupported."""
-    import zlib
+@dataclass(frozen=True)
+class _PngScanlines:
+    """Inflated but still filtered PNG image data."""
 
+    width: int
+    height: int
+    bit_depth: int
+    color_type: int
+    palette: bytes
+    transparency: bytes
+    raw: bytes
+
+
+def _read_png(data: bytes) -> _PngScanlines | None:
+    """Inflate a non-interlaced PNG. None if unsupported or malformed."""
     if len(data) < 8 or data[:8] != b"\x89PNG\r\n\x1a\n":
         return None
     pos = 8
     width = height = 0
     bit_depth = color_type = interlace = None
-    palette: bytes = b""
+    palette = transparency = b""
     idat = bytearray()
     while pos + 8 <= len(data):
         length = struct.unpack_from(">I", data, pos)[0]
@@ -146,6 +160,8 @@ def _decode_png_gray(data: bytes) -> tuple[int, int, bytes] | None:
             interlace = chunk[12]
         elif chunk_type == b"PLTE":
             palette = chunk
+        elif chunk_type == b"tRNS":
+            transparency = chunk
         elif chunk_type == b"IDAT":
             idat.extend(chunk)
             if len(idat) > 256 * 1024 * 1024:
@@ -159,76 +175,105 @@ def _decode_png_gray(data: bytes) -> tuple[int, int, bytes] | None:
         or width * height > _MAX_PNG_PIXELS
         or interlace != 0
         or bit_depth not in (8, 16)
-        or color_type not in (0, 2, 3, 4, 6)
+        or color_type not in _PNG_CHANNELS
+        or (color_type == 3 and bit_depth != 8)
         or not idat
     ):
         return None
-    channels = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}[color_type]
-    bytes_per_sample = 2 if bit_depth == 16 else 1
-    bpp = channels * bytes_per_sample
-    stride = width * bpp
+    stride = width * _PNG_CHANNELS[color_type] * (bit_depth // 8)
+    # Cap decompressed size to the exact expected scanline payload so a
+    # zip-bomb IDAT cannot expand unboundedly.
+    expected = (stride + 1) * height
     try:
-        # Cap decompressed size to the exact expected scanline payload so a
-        # zip-bomb IDAT cannot expand unboundedly.
-        expected = (stride + 1) * height
         raw = zlib.decompressobj().decompress(bytes(idat), expected + 1)
-        if len(raw) > expected:
-            return None
     except zlib.error:
         return None
-    if len(raw) < (stride + 1) * height:
+    if len(raw) != expected:
         return None
-    # Unfilter scanlines.
-    out_rows: list[bytes] = []
-    prev = bytearray(stride)
-    offset = 0
-    for _y in range(height):
-        filter_type = raw[offset]
-        offset += 1
-        row = bytearray(raw[offset : offset + stride])
-        offset += stride
-        if filter_type == 0:
-            pass
-        elif filter_type == 1:
-            for i in range(bpp, stride):
-                row[i] = (row[i] + row[i - bpp]) & 0xFF
-        elif filter_type == 2:
-            for i in range(stride):
-                row[i] = (row[i] + prev[i]) & 0xFF
+    return _PngScanlines(width, height, bit_depth, color_type, palette, transparency, raw)
+
+
+def same_png_pixels(a: bytes, b: bytes) -> bool:
+    """True when two PNGs differ only in compression or metadata.
+
+    Compares inflated scanlines, so it is fast but may miss images that
+    were re-filtered; perceptual_hash() handles those.
+    """
+    first = _read_png(a)
+    return first is not None and first == _read_png(b)
+
+
+def _unfilter_row(filter_type: int, row: bytes, prev: bytes, bpp: int) -> bytes | None:
+    if filter_type == 0:
+        return row
+    if filter_type == 2:
+        return bytes([(x + up) & 0xFF for x, up in zip(row, prev)])
+    if filter_type not in (1, 3, 4):
+        return None
+    # The rest depend on the pixel to the left: handle each byte lane alone.
+    out = bytearray(len(row))
+    for lane in range(bpp):
+        values = []
+        push = values.append
+        left = 0
+        if filter_type == 1:
+            for x in row[lane::bpp]:
+                left = (x + left) & 0xFF
+                push(left)
         elif filter_type == 3:
-            for i in range(stride):
-                left = row[i - bpp] if i >= bpp else 0
-                row[i] = (row[i] + ((left + prev[i]) >> 1)) & 0xFF
-        elif filter_type == 4:
-            for i in range(stride):
-                a = row[i - bpp] if i >= bpp else 0
-                b = prev[i]
-                c = prev[i - bpp] if i >= bpp else 0
-                p = a + b - c
-                pa, pb, pc = abs(p - a), abs(p - b), abs(p - c)
-                pred = a if (pa <= pb and pa <= pc) else (b if pb <= pc else c)
-                row[i] = (row[i] + pred) & 0xFF
+            for x, up in zip(row[lane::bpp], prev[lane::bpp]):
+                left = (x + ((left + up) >> 1)) & 0xFF
+                push(left)
         else:
+            corner = 0
+            for x, up in zip(row[lane::bpp], prev[lane::bpp]):
+                pa = up - corner
+                pb = left - corner
+                pc = pa + pb
+                if pa < 0:
+                    pa = -pa
+                if pb < 0:
+                    pb = -pb
+                if pc < 0:
+                    pc = -pc
+                if pa > pb or pa > pc:
+                    left = up if pb <= pc else corner
+                left = (x + left) & 0xFF
+                corner = up
+                push(left)
+        out[lane::bpp] = bytes(values)
+    return bytes(out)
+
+
+def _decode_png_gray(data: bytes) -> tuple[int, int, bytes] | None:
+    """Decode a non-interlaced PNG to 8-bit grayscale. None if unsupported."""
+    png = _read_png(data)
+    if png is None:
+        return None
+    sample = png.bit_depth // 8
+    bpp = _PNG_CHANNELS[png.color_type] * sample
+    stride = png.width * bpp
+    palette_gray = bytes(
+        (r * 299 + g * 587 + b * 114) // 1000
+        for r, g, b in zip(png.palette[0::3], png.palette[1::3], png.palette[2::3])
+    )[:256].ljust(256, b"\0")
+    gray = bytearray()
+    prev = bytes(stride)
+    for offset in range(0, len(png.raw), stride + 1):
+        row = _unfilter_row(
+            png.raw[offset], png.raw[offset + 1 : offset + 1 + stride], prev, bpp
+        )
+        if row is None:
             return None
-        out_rows.append(bytes(row))
         prev = row
-    # Convert to grayscale (high byte for 16-bit; palette lookup for type 3).
-    gray = bytearray(width * height)
-    step = bpp
-    for y, row in enumerate(out_rows):
-        base = y * width
-        if color_type == 0 or color_type == 4:
-            for x in range(width):
-                gray[base + x] = row[x * step]
-        elif color_type == 3:
-            for x in range(width):
-                idx = row[x] * 3
-                if idx + 2 < len(palette):
-                    r, g, b = palette[idx], palette[idx + 1], palette[idx + 2]
-                    gray[base + x] = (r * 299 + g * 587 + b * 114) // 1000
+        # High byte for 16-bit samples; palette lookup for colour type 3.
+        if png.color_type in (0, 4):
+            gray += row[::bpp]
+        elif png.color_type == 3:
+            gray += row[::bpp].translate(palette_gray)
         else:
-            for x in range(width):
-                i = x * step
-                r, g, b = row[i], row[i + bytes_per_sample], row[i + 2 * bytes_per_sample]
-                gray[base + x] = (r * 299 + g * 587 + b * 114) // 1000
-    return width, height, bytes(gray)
+            gray += bytes([
+                (r * 299 + g * 587 + b * 114) // 1000
+                for r, g, b in zip(row[::bpp], row[sample::bpp], row[2 * sample :: bpp])
+            ])
+    return png.width, png.height, bytes(gray)

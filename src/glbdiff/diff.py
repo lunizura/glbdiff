@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import array
 import math
+import sys
 from dataclasses import dataclass
 
 from glbdiff.models import (
@@ -14,11 +16,18 @@ from glbdiff.models import (
     MetricDelta,
     NodeSummary,
     Severity,
+    TextureSummary,
 )
-from glbdiff.textures import hash_distance
+from glbdiff.textures import hash_distance, perceptual_hash, same_png_pixels
 
 MAX_FINDINGS = 5000
 MAX_SUMMARY = 500
+# Largest per-component difference in NORMAL/TANGENT treated as rounding.
+# Re-exporting an unchanged model from Blender moves them by up to 0.0005.
+DIRECTION_TOLERANCE = 0.002
+# Pixels decoded per diff to judge changed PNGs visually (one 2048x2048 pair);
+# past it, changed textures are still reported, without a visual score.
+MAX_VISUAL_PIXELS = 2 * 2048 * 2048
 
 
 @dataclass
@@ -96,7 +105,69 @@ def _aabb_differs(a: AABB | None, b: AABB | None, tol: float = 1e-5) -> bool:
     )
 
 
-def _mesh_modified(old_m: MeshSummary, new_m: MeshSummary) -> bool:
+def _same_directions(old_m: MeshSummary, new_m: MeshSummary, name: str) -> bool:
+    """True when two sets of unit vectors differ by exporter rounding only."""
+    if old_m.read_data is None or new_m.read_data is None:
+        return False
+    old_data, new_data = old_m.read_data(name), new_m.read_data(name)
+    if old_data is None or new_data is None or len(old_data) != len(new_data):
+        return False
+    for old_part, new_part in zip(old_data, new_data):
+        if not (old_part.is_float and new_part.is_float):
+            return False
+        if len(old_part.raw) != len(new_part.raw):
+            return False
+        a, b = array.array("f", old_part.raw), array.array("f", new_part.raw)
+        if sys.byteorder == "big":
+            a.byteswap()
+            b.byteswap()
+        if not all(abs(x - y) <= DIRECTION_TOLERANCE for x, y in zip(a, b)):
+            return False
+    return True
+
+
+def _edited_data(old_m: MeshSummary, new_m: MeshSummary) -> list[str]:
+    """Names of the vertex data whose content changed."""
+    shared = sorted(old_m.data_hashes.keys() & new_m.data_hashes.keys())
+    changed = [n for n in shared if old_m.data_hashes[n] != new_m.data_hashes[n]]
+    if old_m.vertex_count == new_m.vertex_count:
+        return [
+            n for n in changed
+            if n not in ("NORMAL", "TANGENT") or not _same_directions(old_m, new_m, n)
+        ]
+    if old_m.triangle_count != new_m.triangle_count:
+        return []  # Remodelled: the counts already say so.
+    # Exporters split or merge vertices at seams, which shifts every row.
+    # Compare the distinct values, so only new or lost values count.
+    if old_m.read_data is None or new_m.read_data is None:
+        return []
+    edited = []
+    for name in changed:
+        if name in ("NORMAL", "TANGENT", "INDICES"):
+            continue  # Follow from the split itself.
+        old_data, new_data = old_m.read_data(name), new_m.read_data(name)
+        if old_data is None or new_data is None:
+            continue
+        values = [
+            {
+                (part.element_size, part.raw[i : i + part.element_size])
+                for part in data
+                for i in range(0, len(part.raw), part.element_size)
+            }
+            for data in (old_data, new_data)
+        ]
+        if values[0] != values[1]:
+            edited.append(name)
+    return edited
+
+
+def _shape_key(mesh: MeshSummary) -> str:
+    """Fingerprint without the vertex count, which re-exports can change."""
+    counts = mesh.fingerprint.split("|")[0]
+    return counts.split("/", 1)[-1] if mesh.triangle_count else counts
+
+
+def _mesh_modified(old_m: MeshSummary, new_m: MeshSummary, edited: list[str]) -> bool:
     return (
         old_m.primitive_count != new_m.primitive_count
         or old_m.vertex_count != new_m.vertex_count
@@ -110,7 +181,8 @@ def _mesh_modified(old_m: MeshSummary, new_m: MeshSummary) -> bool:
         or old_m.is_draco_compressed != new_m.is_draco_compressed
         or old_m.is_meshopt_compressed != new_m.is_meshopt_compressed
         or old_m.fingerprint != new_m.fingerprint
-        or old_m.data_hashes != new_m.data_hashes
+        or old_m.data_hashes.keys() != new_m.data_hashes.keys()
+        or bool(edited)
         or _aabb_differs(old_m.local_aabb, new_m.local_aabb)
     )
 
@@ -153,6 +225,25 @@ def _animation_modified(old_a: AnimationSummary, new_a: AnimationSummary) -> boo
         for c in new_a.channels
     )
     return old_channels != new_channels
+
+
+def _visual_distance(
+    old: TextureSummary, new: TextureSummary, budget: int
+) -> tuple[int | None, int]:
+    """(perceptual distance or None if unknown, remaining pixel budget)."""
+    if not old.png_data or not new.png_data:
+        return None, budget
+    if (old.width, old.height) != (new.width, new.height):
+        return None, budget
+    if same_png_pixels(old.png_data, new.png_data):
+        return 0, budget
+    cost = 2 * (old.width or 0) * (old.height or 0)
+    if cost > budget:
+        return None, budget
+    for tex in (old, new):
+        if tex.perceptual_hash is None:
+            tex.perceptual_hash = perceptual_hash(tex.png_data, tex.mime_type)
+    return hash_distance(old.perceptual_hash, new.perceptual_hash), budget - cost
 
 
 def _match_renames(
@@ -246,7 +337,7 @@ def diff_assets(
         if node.mesh_name is not None:
             for mesh in asset.meshes:
                 if mesh.name == node.mesh_name:
-                    mesh_key = mesh.fingerprint.split("|")[0]
+                    mesh_key = _shape_key(mesh)
                     break
         return repr(
             (
@@ -272,6 +363,14 @@ def diff_assets(
         {n: old_meshes[n].fingerprint.split("|")[0] for n in removed_meshes},
         {n: new_meshes[n].fingerprint.split("|")[0] for n in added_meshes},
     )
+    # Second pass: a re-export may also have split or merged vertices.
+    matched = {name for pair in renamed_meshes for name in pair}
+    renamed_meshes += _match_renames(
+        [n for n in removed_meshes if n not in matched],
+        [n for n in added_meshes if n not in matched],
+        {n: _shape_key(old_meshes[n]) for n in removed_meshes},
+        {n: _shape_key(new_meshes[n]) for n in added_meshes},
+    )
     renamed_old = {pair[0] for pair in renamed_meshes}
     renamed_new = {pair[1] for pair in renamed_meshes}
     added_meshes = [n for n in added_meshes if n not in renamed_new]
@@ -279,17 +378,24 @@ def diff_assets(
     mesh_pairs: list[tuple[str, str]] = [
         (n, n) for n in sorted(old_meshes.keys() & new_meshes.keys())
     ] + renamed_meshes
+    edited_data = {
+        new_name: _edited_data(old_meshes[old_name], new_meshes[new_name])
+        for old_name, new_name in mesh_pairs
+    }
     modified_meshes = sorted(
         new_name
         for old_name, new_name in mesh_pairs
-        if _mesh_modified(old_meshes[old_name], new_meshes[new_name])
+        if _mesh_modified(old_meshes[old_name], new_meshes[new_name], edited_data[new_name])
     )
     for old_name, new_name in renamed_meshes:
         add(
             "MESH_RENAMED", options.rename_severity, new_name,
             f"Mesh '{old_name}' was renamed to '{new_name}' (same geometry fingerprint).",
         )
-        same_data = old_meshes[old_name].data_hashes == new_meshes[new_name].data_hashes
+        same_data = (
+            not edited_data[new_name]
+            and old_meshes[old_name].vertex_count == new_meshes[new_name].vertex_count
+        )
         note(
             f"Mesh '{old_name}' renamed to '{new_name}' "
             + ("(geometry unchanged)" if same_data else "(same structure, data edited)")
@@ -512,6 +618,7 @@ def diff_assets(
     added_textures = [n for n in added_textures if n not in {p[1] for p in renamed_textures}]
     removed_textures = [n for n in removed_textures if n not in {p[0] for p in renamed_textures}]
     modified_textures: list[str] = []
+    pixel_budget = MAX_VISUAL_PIXELS
     for name in sorted(old_textures.keys() & new_textures.keys()):
         old_tex, new_tex = old_textures[name], new_textures[name]
         if (
@@ -521,7 +628,7 @@ def diff_assets(
             or old_tex.mime_type != new_tex.mime_type
         ):
             modified_textures.append(name)
-            distance = hash_distance(old_tex.perceptual_hash, new_tex.perceptual_hash)
+            distance, pixel_budget = _visual_distance(old_tex, new_tex, pixel_budget)
             dims_changed = (old_tex.width, old_tex.height) != (new_tex.width, new_tex.height)
             if distance is not None and distance <= 8 and not dims_changed:
                 add(
@@ -534,7 +641,8 @@ def diff_assets(
             else:
                 detail = (
                     f"perceptual distance {distance}/64" if distance is not None
-                    else "no perceptual hash available"
+                    else "size changed" if dims_changed
+                    else "not compared visually"
                 )
                 add(
                     "TEXTURE_CHANGED", options.texture_change_severity, name,
@@ -797,21 +905,25 @@ def diff_assets(
                 f"Mesh '{new_name}' verts {old_m.vertex_count} -> {new_m.vertex_count}, "
                 f"tris {old_m.triangle_count} -> {new_m.triangle_count}"
             )
-        else:
-            edited = [
-                key
-                for key in sorted(old_m.data_hashes.keys() & new_m.data_hashes.keys())
-                if old_m.data_hashes[key] != new_m.data_hashes[key]
-            ]
-            if edited:
-                add(
-                    "MESH_DATA_CHANGED", options.mesh_data_severity, new_name,
-                    f"Mesh '{new_name}' data edited with the same vertex/triangle "
-                    f"counts: {', '.join(edited)}.",
-                )
-                note(f"Mesh '{new_name}' data edited (same counts): {', '.join(edited)}")
-            elif old_m.fingerprint != new_m.fingerprint and old_name == new_name:
-                note(f"Mesh '{new_name}' geometry edited (same counts)")
+        edited = edited_data[new_name]
+        if edited:
+            same = (
+                "vertex/triangle counts"
+                if old_m.vertex_count == new_m.vertex_count
+                else "triangle count"
+            )
+            add(
+                "MESH_DATA_CHANGED", options.mesh_data_severity, new_name,
+                f"Mesh '{new_name}' data edited with the same {same}: {', '.join(edited)}.",
+            )
+            note(f"Mesh '{new_name}' data edited (same {same}): {', '.join(edited)}")
+        elif (
+            old_m.vertex_count == new_m.vertex_count
+            and old_m.triangle_count == new_m.triangle_count
+            and old_m.fingerprint != new_m.fingerprint
+            and old_name == new_name
+        ):
+            note(f"Mesh '{new_name}' geometry edited (same counts)")
     for m_name in removed_meshes:
         add("MESH_REMOVED", "BREAKING", m_name, f"Mesh '{m_name}' was removed.")
         note(f"Mesh '{m_name}' removed")

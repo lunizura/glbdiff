@@ -32,12 +32,13 @@ from glbdiff.models import (
     MeshSummary,
     MorphTargetSummary,
     NodeSummary,
+    PackedData,
     SkinSummary,
     TextureSummary,
     Vec3,
     WireframePreview,
 )
-from glbdiff.textures import estimate_vram_bytes, perceptual_hash, sniff_image_header
+from glbdiff.textures import estimate_vram_bytes, sniff_image_header
 
 _GLB_MAGIC = 0x46546C67  # b"glTF"
 _GLB_CHUNK_JSON = 0x4E4F534A  # b"JSON"
@@ -647,10 +648,7 @@ class _AccessorReader:
             if stride == elem_size:
                 digest.update(memoryview(buf)[start : start + total])
             elif start + total <= len(buf):
-                packed = bytearray(count * elem_size)
-                for byte in range(elem_size):
-                    packed[byte::elem_size] = buf[start + byte : start + total : stride]
-                digest.update(packed)
+                digest.update(_pack_rows(buf, start, total, stride, elem_size, count))
             else:
                 # Meshopt fallback views may extend past the real buffer.
                 digest.update(memoryview(buf)[start : start + total])
@@ -661,6 +659,23 @@ class _AccessorReader:
         result = digest.hexdigest()
         self._hash_cache[idx] = result
         return result
+
+    def packed(self, idx: int) -> PackedData | None:
+        """Plain element bytes, or None for sparse/bufferless/short data."""
+        acc = self.accessors[idx]
+        span = self._span(idx)
+        if span is None or acc["_count"] == 0 or self._sparse_overrides(idx):
+            return None
+        buf, start, stride, elem_size = span
+        count = acc["_count"]
+        total = (count - 1) * stride + elem_size
+        if start + total > len(buf):
+            return None
+        return PackedData(
+            raw=bytes(_pack_rows(buf, start, total, stride, elem_size, count)),
+            element_size=elem_size,
+            is_float=acc["_comp"] == 5126,
+        )
 
     def declared_aabb(self, idx: int) -> AABB | None:
         acc = self.accessors[idx]
@@ -809,6 +824,29 @@ class _AccessorReader:
         comp_size = _COMP_FORMATS[acc["_comp"]][1]
         column = arr[:: stride // comp_size][: acc["_count"]]
         return int(max(column)) if len(column) else None
+
+
+def _pack_rows(
+    buf: bytes, start: int, total: int, stride: int, elem_size: int, count: int
+) -> bytes | bytearray | memoryview:
+    """Elements of a possibly interleaved span, back to back."""
+    if stride == elem_size:
+        return memoryview(buf)[start : start + total]
+    packed = bytearray(count * elem_size)
+    for byte in range(elem_size):
+        packed[byte::elem_size] = buf[start + byte : start + total : stride]
+    return packed
+
+
+def _data_reader(
+    reader: _AccessorReader, sources: dict[str, list[int]]
+) -> Callable[[str], list[PackedData] | None]:
+    def read(name: str) -> list[PackedData] | None:
+        packed = [reader.packed(idx) for idx in sources.get(name, [])]
+        found = [item for item in packed if item is not None]
+        return found if found and len(found) == len(packed) else None
+
+    return read
 
 
 def _triangle_count(elem_count: int, mode: int) -> int:
@@ -1038,6 +1076,9 @@ def parse_asset_bytes(
     """
     _reject_lfs_pointer(raw, source_name)
     file_size = len(raw)
+    # Counted in the reported size, so that a .gltf is comparable to a .glb
+    # and size budgets see growth in its .bin and images.
+    external_sizes: dict[str, int] = {}
     warnings: list[str] = []
 
     def warn(message: str) -> None:
@@ -1160,6 +1201,7 @@ def parse_asset_bytes(
             buffers.append(b"")
         elif isinstance(uri, str):
             data = read_external(uri, byte_len, "buffer")
+            external_sizes[uri] = len(data)
             if len(data) < byte_len:
                 raise _fail(f"External buffer {idx} shorter than declared byteLength")
             buffers.append(data[:byte_len])
@@ -1192,7 +1234,9 @@ def parse_asset_bytes(
             if read_external is None:
                 warn(f"External image '{uri}' not loaded")
                 return b""
-            return read_external(uri, None, "image")
+            data = read_external(uri, None, "image")
+            external_sizes[uri] = len(data)
+            return data
         if uri is not None:
             raise _fail(f"images[{img_idx}].uri must be a string")
         return b""
@@ -1219,8 +1263,8 @@ def parse_asset_bytes(
             width=width,
             height=height,
             sha256=hashlib.sha256(img_bytes).hexdigest() if img_bytes else None,
-            perceptual_hash=perceptual_hash(img_bytes, mime) if img_bytes else None,
             vram_bytes=estimate_vram_bytes(width, height),
+            png_data=img_bytes if mime == "image/png" else b"",
         )
         return summary, len(img_bytes)
 
@@ -1380,6 +1424,7 @@ def parse_asset_bytes(
         prim_aabbs: list[AABB] = []
         prim_modes: list[int] = []
         fingerprint_parts: list[str] = []
+        data_sources: dict[str, list[int]] = {}
         data_parts: dict[str, list[str]] = {}
         # First pass: validate primitives and gather counts so the
         # wireframe budget can be shared proportionally.
@@ -1486,6 +1531,7 @@ def parse_asset_bytes(
                         data_parts.setdefault(data_name, []).append(
                             f"{p_idx}:{reader.hash_accessor(acc_idx)}"
                         )
+                        data_sources.setdefault(data_name, []).append(acc_idx)
             tri_count = _triangle_count(elem_count, mode)
             m_verts += prim_vcount
             m_tris += tri_count
@@ -1620,6 +1666,7 @@ def parse_asset_bytes(
                     data_name: hashlib.sha256("|".join(parts).encode()).hexdigest()
                     for data_name, parts in sorted(data_parts.items())
                 },
+                read_data=_data_reader(reader, data_sources),
             )
         )
 
@@ -1944,7 +1991,7 @@ def parse_asset_bytes(
     return AssetSummary(
         path=source_name,
         container_format=container_format,  # type: ignore[arg-type]
-        file_size_bytes=file_size,
+        file_size_bytes=file_size + sum(external_sizes.values()),
         generator=generator,
         extensions_used=extensions_used,
         node_count=len(nodes_raw),

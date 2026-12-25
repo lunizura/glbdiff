@@ -8,7 +8,7 @@ import re
 import subprocess
 from pathlib import Path
 
-from glbdiff.errors import GitSourceError, MissingInRevisionError
+from glbdiff.errors import GitSourceError, LfsNotDownloadedError, MissingInRevisionError
 from glbdiff.lfs import LfsPointer, parse_lfs_pointer
 from glbdiff.models import AssetSummary
 from glbdiff.parser import (
@@ -43,7 +43,7 @@ def split_git_spec(spec: str) -> tuple[str, str] | None:
     return match["prefix"], path.replace("\\", "/") if os.name == "nt" else path
 
 
-def _git(*args: str, stdin: bytes = b"") -> subprocess.CompletedProcess[bytes]:
+def git(*args: str, stdin: bytes = b"") -> subprocess.CompletedProcess[bytes]:
     try:
         return subprocess.run(["git", *args], input=stdin, capture_output=True, check=False)
     except (OSError, ValueError) as exc:
@@ -51,7 +51,7 @@ def _git(*args: str, stdin: bytes = b"") -> subprocess.CompletedProcess[bytes]:
 
 
 def _git_text(*args: str) -> str | None:
-    result = _git(*args)
+    result = git(*args)
     if result.returncode != 0:
         return None
     return result.stdout.decode("utf-8", "replace").strip()
@@ -73,7 +73,7 @@ def _check_revision(prefix: str, spec: str) -> None:
         )
 
 
-def _read_blob(prefix: str, path: str, cap: int) -> bytes:
+def read_blob(prefix: str, path: str, cap: int) -> bytes:
     """Contents of one committed file, with LFS pointers resolved."""
     spec = prefix + path
     oid = _object_id(spec)
@@ -86,13 +86,13 @@ def _read_blob(prefix: str, path: str, cap: int) -> bytes:
             )
         raise MissingInRevisionError(f"'{spec}' does not exist in Git")
     # Prints "<oid> <type> <size>".
-    info = _git("cat-file", "--batch-check", stdin=oid.encode() + b"\n").stdout.split()
+    info = git("cat-file", "--batch-check", stdin=oid.encode() + b"\n").stdout.split()
     if len(info) != 3 or info[1] != b"blob":
         raise GitSourceError(f"'{spec}' is not a file")
     size = int(info[2])
     if size > cap:
         raise GitSourceError(f"'{spec}' is {size} bytes, over the {cap}-byte cap")
-    result = _git("cat-file", "blob", oid)
+    result = git("cat-file", "blob", oid)
     if result.returncode != 0:
         detail = result.stderr.decode("utf-8", "replace").strip()
         raise GitSourceError(f"Cannot read '{spec}' from Git: {detail}")
@@ -115,7 +115,7 @@ def _read_lfs_object(pointer: LfsPointer, spec: str, prefix: str, cap: int) -> b
         data = b""
     if len(data) != pointer.size:
         fetch = "git lfs fetch" if prefix.startswith(":") else f"git lfs fetch origin {prefix[:-1]}"
-        raise GitSourceError(
+        raise LfsNotDownloadedError(
             f"'{spec}' is stored in Git LFS and has not been downloaded. Run: {fetch}"
         )
     return data
@@ -134,7 +134,7 @@ def load_asset(spec: str) -> AssetSummary:
     prefix, path = parts
     if prefix.startswith("-"):
         raise GitSourceError(f"Invalid Git revision in '{spec}'")
-    raw = _read_blob(prefix, path, MAX_FILE_BYTES)
+    raw = read_blob(prefix, path, MAX_FILE_BYTES)
 
     def read_external(uri: str, limit: int | None, what: str) -> bytes:
         relative = relative_external_path(uri)
@@ -142,7 +142,7 @@ def load_asset(spec: str) -> AssetSummary:
         folder = posixpath.dirname(path)
         sibling = f"{folder}/{relative}" if folder else relative
         try:
-            return _read_blob(prefix, sibling, MAX_EXTERNAL_BYTES)
+            return read_blob(prefix, sibling, MAX_EXTERNAL_BYTES)
         except MissingInRevisionError as exc:
             raise GitSourceError(f"External {what} '{uri}' of '{spec}': {exc}") from exc
 

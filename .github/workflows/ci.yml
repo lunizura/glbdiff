@@ -20,6 +20,23 @@ jobs:
         with:
           args: "check --select E4,E7,E9,F ."
 
+  # Runs the published action on this repository's own changes.
+  action:
+    if: github.event_name == 'pull_request'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: ./
+        with:
+          allow-breaking: "true"
+          comment: "false"
+
   test:
     runs-on: ${{ matrix.os }}
     strategy:

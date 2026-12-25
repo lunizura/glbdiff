@@ -17,6 +17,10 @@ class GitSourceError(GlbDiffError):
     """Raised when an asset cannot be read from a Git revision."""
 
 
+class LfsNotDownloadedError(GitSourceError):
+    """Raised when a revision's Git LFS content is not in the local cache."""
+
+
 class MissingInRevisionError(GitSourceError):
     """Raised when a valid Git revision does not contain the file."""
 

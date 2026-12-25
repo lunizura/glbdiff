@@ -346,7 +346,6 @@ def test_texture_perceptual_hash_reencode_vs_change(tmp_path: Path) -> None:
     old = parse_asset(_hero(tmp_path, "v1.glb", tex=png_a))
     reencoded = parse_asset(_hero(tmp_path, "v2.glb", tex=png_a2))
     changed = parse_asset(_hero(tmp_path, "v3.glb", tex=_real_png(16, 16, inverted)))
-    assert old.textures[0].perceptual_hash is not None
     assert old.textures[0].vram_bytes == (16 * 16 * 4 * 4) // 3
     codes = {f.code for f in diff_assets(old, reencoded).findings}
     assert "TEXTURE_REENCODED" in codes and "TEXTURE_CHANGED" not in codes
