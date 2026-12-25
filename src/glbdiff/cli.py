@@ -9,8 +9,16 @@ from typing import Sequence
 
 from glbdiff import __version__
 from glbdiff.diff import diff_assets
-from glbdiff.errors import GlbDiffError
+from glbdiff.errors import (
+    GitLfsPointerError,
+    GitSourceError,
+    GlbDiffError,
+    MissingInRevisionError,
+)
+from glbdiff.gitsource import empty_baseline, load_asset, split_git_spec
+from glbdiff.lfs import parse_lfs_pointer
 from glbdiff.llm_client import generate_pr_summary
+from glbdiff.models import AssetSummary
 from glbdiff.parser import parse_asset
 from glbdiff.policy import PolicyConfig, evaluate_policy
 from glbdiff.report_html import generate_html_diff
@@ -21,12 +29,37 @@ def _write_output(path_str: str, content: str, inputs: tuple[str, ...] = ()) -> 
     out_path = Path(path_str)
     resolved = out_path.resolve()
     for input_path in inputs:
-        if resolved == Path(input_path).resolve():
+        if split_git_spec(input_path) is None and resolved == Path(input_path).resolve():
             raise GlbDiffError(
                 f"Refusing to overwrite input asset '{input_path}' with report output"
             )
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(content, encoding="utf-8")
+
+
+def _add_assets(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "old", help="Baseline .glb/.gltf: a file, or a Git version like HEAD~1:models/hero.glb."
+    )
+    parser.add_argument(
+        "new", help="Updated .glb/.gltf: a file, or a Git version like HEAD:models/hero.glb."
+    )
+    parser.add_argument(
+        "--allow-new",
+        action="store_true",
+        help="If OLD is a Git version that lacks the file, treat NEW as a newly added asset.",
+    )
+
+
+def _load_pair(args: argparse.Namespace) -> tuple[AssetSummary, AssetSummary, bool]:
+    """(old, new, is_new_file) for the commands that compare two assets."""
+    new_asset = load_asset(args.new)
+    try:
+        return load_asset(args.old), new_asset, False
+    except MissingInRevisionError as exc:
+        if not args.allow_new:
+            raise GitSourceError(f"{exc}. If it is a new asset, add --allow-new") from exc
+        return empty_baseline(args.old, new_asset), new_asset, True
 
 
 def _add_profile(parser: argparse.ArgumentParser) -> None:
@@ -48,8 +81,7 @@ def _build_parser() -> argparse.ArgumentParser:
 
     # 1. diff
     p_diff = sub.add_parser("diff", help="Show semantic diff between two .glb/.gltf assets.")
-    p_diff.add_argument("old", help="Path to baseline .glb/.gltf file.")
-    p_diff.add_argument("new", help="Path to updated .glb/.gltf file.")
+    _add_assets(p_diff)
     p_diff.add_argument(
         "--format",
         choices=["text", "markdown", "json"],
@@ -68,8 +100,7 @@ def _build_parser() -> argparse.ArgumentParser:
 
     # 2. check
     p_check = sub.add_parser("check", help="Evaluate CI budgets and breaking-change policy gate.")
-    p_check.add_argument("old", help="Path to baseline .glb/.gltf file.")
-    p_check.add_argument("new", help="Path to updated .glb/.gltf file.")
+    _add_assets(p_check)
     p_check.add_argument("--max-tri-pct", type=float, default=None, help="Max stored or drawn triangle increase %%.")
     p_check.add_argument("--max-size-pct", type=float, default=None, help="Max file size increase %%.")
     p_check.add_argument("--max-tris", type=int, default=None, help="Max absolute stored or drawn triangle count.")
@@ -113,15 +144,13 @@ def _build_parser() -> argparse.ArgumentParser:
         "html",
         help="Generate standalone dual-canvas 3D HTML diff inspector.",
     )
-    p_html.add_argument("old", help="Path to baseline .glb/.gltf file.")
-    p_html.add_argument("new", help="Path to updated .glb/.gltf file.")
+    _add_assets(p_html)
     p_html.add_argument("-o", "--output", required=True, help="Output HTML report path.")
     _add_profile(p_html)
 
     # 6. summary
     p_sum = sub.add_parser("summary", help="Generate Markdown PR review summary.")
-    p_sum.add_argument("old", help="Path to baseline .glb/.gltf file.")
-    p_sum.add_argument("new", help="Path to updated .glb/.gltf file.")
+    _add_assets(p_sum)
     p_sum.add_argument(
         "--provider",
         choices=["heuristic", "gemini", "openai", "ollama"],
@@ -136,8 +165,7 @@ def _build_parser() -> argparse.ArgumentParser:
 
 
 def _cmd_diff(args: argparse.Namespace) -> int:
-    old_asset = parse_asset(args.old)
-    new_asset = parse_asset(args.new)
+    old_asset, new_asset, _ = _load_pair(args)
     report = diff_assets(old_asset, new_asset, profile=args.profile)
 
     if args.format == "json":
@@ -172,8 +200,11 @@ def _cmd_check(args: argparse.Namespace) -> int:
         max_texture_vram_bytes_abs=args.max_vram_bytes,
         max_vertices_abs=args.max_vertices,
     )
-    old_asset = parse_asset(args.old)
-    new_asset = parse_asset(args.new)
+    old_asset, new_asset, is_new = _load_pair(args)
+    if is_new:
+        # Nothing to grow from: only the absolute caps can apply.
+        policy.max_tri_increase_pct = None
+        policy.max_file_size_increase_pct = None
     report = diff_assets(old_asset, new_asset, profile=args.profile)
     violations = evaluate_policy(report, policy)
 
@@ -200,7 +231,15 @@ def _cmd_textconv(args: argparse.Namespace) -> int:
     # Git hands textconv a lone temporary copy of a committed .gltf, without
     # its .bin or images. Never load those, so both sides of a git diff are
     # described the same way and a missing file cannot abort the diff.
-    asset = parse_asset(args.asset, load_external=False)
+    try:
+        asset = parse_asset(args.asset, load_external=False)
+    except GitLfsPointerError:
+        # Failing here would abort the whole git diff, so show the pointer.
+        pointer = parse_lfs_pointer(Path(args.asset).read_bytes())
+        if pointer is None:
+            raise
+        sys.stdout.write(pointer.to_textconv())
+        return 0
     sys.stdout.write(asset.to_textconv())
     return 0
 
@@ -266,8 +305,7 @@ def _cmd_git_setup(args: argparse.Namespace) -> int:
 
 
 def _cmd_html(args: argparse.Namespace) -> int:
-    old_asset = parse_asset(args.old)
-    new_asset = parse_asset(args.new)
+    old_asset, new_asset, _ = _load_pair(args)
     report = diff_assets(old_asset, new_asset, profile=args.profile)
     html_doc = generate_html_diff(report)
     _write_output(args.output, html_doc, inputs=(args.old, args.new))
@@ -276,8 +314,7 @@ def _cmd_html(args: argparse.Namespace) -> int:
 
 
 def _cmd_summary(args: argparse.Namespace) -> int:
-    old_asset = parse_asset(args.old)
-    new_asset = parse_asset(args.new)
+    old_asset, new_asset, _ = _load_pair(args)
     report = diff_assets(old_asset, new_asset, profile=args.profile)
     md = generate_pr_summary(report, provider_name=args.provider, model=args.model)
     if args.output:

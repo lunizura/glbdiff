@@ -135,12 +135,35 @@ Git passes `textconv` only the `.gltf` itself, so external `.bin` and image file
 
 ---
 
+## Compare Git Versions
+
+`diff`, `check`, `html` and `summary` accept a Git version in place of a file:
+
+```bash
+glbdiff diff HEAD~1:models/hero.glb models/hero.glb   # last commit vs working copy
+glbdiff diff main:models/hero.glb HEAD:models/hero.glb
+glbdiff diff HEAD:./hero.glb hero.glb                 # relative to the current folder
+```
+
+Paths start at the repository root unless they begin with `./`, as in Git itself. A `.gltf` takes its `.bin` and images from the same version.
+
+If the old version does not contain the file, glbdiff exits with `2`. Add `--allow-new` to treat it as a newly added asset: absolute caps still apply, percentage budgets do not.
+
+**Git LFS:** versions stored in LFS are read from your local LFS cache. glbdiff never downloads anything; if a version is missing, the error gives the `git lfs fetch` command to run.
+
+---
+
 ## GitHub Actions CI Budget Gate
 
 ```yaml
+- uses: actions/checkout@v4
+  with:
+    fetch-depth: 0   # the base branch must be available to compare against
+    lfs: true        # only if you store models in Git LFS
 - name: Check 3D asset budgets
   run: |
-    glbdiff check origin/main_hero.glb assets/hero.glb \
+    # With LFS, first run: git lfs fetch origin main
+    glbdiff check origin/main:assets/hero.glb assets/hero.glb --allow-new \
       --max-tri-pct 10 \
       --max-size-pct 15 \
       --max-tris 50000
@@ -149,7 +172,7 @@ Git passes `textconv` only the `.gltf` itself, so external `.bin` and image file
 Exit codes for `glbdiff check`:
 - `0`: All policy checks passed.
 - `1`: One or more policy violations (breaking changes or budget exceeded).
-- `2`: Invalid GLB/glTF input, path-traversal error, or invalid threshold configuration.
+- `2`: Invalid GLB/glTF input, missing Git version or LFS file, path-traversal error, or invalid threshold configuration.
 
 `--max-tris` and `--max-tri-pct` check both stored triangles and drawn triangles (a mesh used by 500 nodes is drawn 500 times).
 
