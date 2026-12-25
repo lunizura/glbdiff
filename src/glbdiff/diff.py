@@ -39,6 +39,7 @@ class DiffOptions:
     rename_severity: Severity = "WARNING"
     keyframe_edit_severity: Severity = "INFO"
     texture_change_severity: Severity = "WARNING"
+    mesh_data_severity: Severity = "INFO"
 
     @classmethod
     def from_profile(cls, profile: str) -> DiffOptions:
@@ -57,6 +58,7 @@ class DiffOptions:
                 rename_severity="BREAKING",
                 keyframe_edit_severity="WARNING",
                 texture_change_severity="WARNING",
+                mesh_data_severity="WARNING",
             )
         if name == "lenient":
             return cls(
@@ -108,6 +110,7 @@ def _mesh_modified(old_m: MeshSummary, new_m: MeshSummary) -> bool:
         or old_m.is_draco_compressed != new_m.is_draco_compressed
         or old_m.is_meshopt_compressed != new_m.is_meshopt_compressed
         or old_m.fingerprint != new_m.fingerprint
+        or old_m.data_hashes != new_m.data_hashes
         or _aabb_differs(old_m.local_aabb, new_m.local_aabb)
     )
 
@@ -207,6 +210,7 @@ def diff_assets(
         "file_size_bytes": _metric_delta(old.file_size_bytes, new.file_size_bytes),
         "total_vertices": _metric_delta(old.total_vertices, new.total_vertices),
         "total_triangles": _metric_delta(old.total_triangles, new.total_triangles),
+        "drawn_triangles": _metric_delta(old.drawn_triangles, new.drawn_triangles),
         "total_primitives": _metric_delta(old.total_primitives, new.total_primitives),
         "total_texture_bytes": _metric_delta(old.total_texture_bytes, new.total_texture_bytes),
         "total_texture_vram_bytes": _metric_delta(
@@ -285,7 +289,11 @@ def diff_assets(
             "MESH_RENAMED", options.rename_severity, new_name,
             f"Mesh '{old_name}' was renamed to '{new_name}' (same geometry fingerprint).",
         )
-        note(f"Mesh '{old_name}' renamed to '{new_name}' (geometry unchanged)")
+        same_data = old_meshes[old_name].data_hashes == new_meshes[new_name].data_hashes
+        note(
+            f"Mesh '{old_name}' renamed to '{new_name}' "
+            + ("(geometry unchanged)" if same_data else "(same structure, data edited)")
+        )
 
     # --- Materials (+ rename detection) ---
     old_mats = {m.name: m for m in old.materials}
@@ -789,8 +797,21 @@ def diff_assets(
                 f"Mesh '{new_name}' verts {old_m.vertex_count} -> {new_m.vertex_count}, "
                 f"tris {old_m.triangle_count} -> {new_m.triangle_count}"
             )
-        elif old_m.fingerprint != new_m.fingerprint and old_name == new_name:
-            note(f"Mesh '{new_name}' geometry edited (same counts)")
+        else:
+            edited = [
+                key
+                for key in sorted(old_m.data_hashes.keys() & new_m.data_hashes.keys())
+                if old_m.data_hashes[key] != new_m.data_hashes[key]
+            ]
+            if edited:
+                add(
+                    "MESH_DATA_CHANGED", options.mesh_data_severity, new_name,
+                    f"Mesh '{new_name}' data edited with the same vertex/triangle "
+                    f"counts: {', '.join(edited)}.",
+                )
+                note(f"Mesh '{new_name}' data edited (same counts): {', '.join(edited)}")
+            elif old_m.fingerprint != new_m.fingerprint and old_name == new_name:
+                note(f"Mesh '{new_name}' geometry edited (same counts)")
     for m_name in removed_meshes:
         add("MESH_REMOVED", "BREAKING", m_name, f"Mesh '{m_name}' was removed.")
         note(f"Mesh '{m_name}' removed")
@@ -894,6 +915,17 @@ def diff_assets(
             "TRIANGLE_SPIKE", "WARNING", "total_triangles",
             f"Triangle count increased by {tri_pct:.2f}% "
             f"({old.total_triangles} -> {new.total_triangles}).",
+        )
+    drawn_pct = metrics["drawn_triangles"].pct_change
+    if (
+        drawn_pct is not None
+        and drawn_pct > options.triangle_spike_pct
+        and not (tri_pct is not None and tri_pct > options.triangle_spike_pct)
+    ):
+        add(
+            "TRIANGLE_SPIKE", "WARNING", "drawn_triangles",
+            f"Drawn triangle count increased by {drawn_pct:.2f}% "
+            f"({old.drawn_triangles} -> {new.drawn_triangles}).",
         )
 
     # 12: Texture memory spike (payload and estimated VRAM)

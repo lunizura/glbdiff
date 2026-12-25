@@ -7,6 +7,12 @@ from glbdiff.errors import PolicyConfigError
 from glbdiff.models import DiffReport
 
 
+_TRIANGLE_METRICS = (
+    ("total_triangles", "Triangle"),
+    ("drawn_triangles", "Drawn triangle"),
+)
+
+
 @dataclass
 class PolicyConfig:
     fail_on_breaking: bool = True
@@ -61,18 +67,23 @@ def evaluate_policy(report: DiffReport, policy: PolicyConfig) -> list[str]:
 
     # A percentage budget must not pass vacuously when the baseline is
     # zero: 0 -> 100k triangles is an unbounded increase, not "n/a".
+    # Drawn triangles only add a violation when stored ones pass, so one
+    # regression is not reported twice.
     if policy.max_tri_increase_pct is not None:
-        tri = report.metrics["total_triangles"]
-        if tri.old_val == 0 and tri.new_val > 0:
-            violations.append(
-                f"Triangle count grew from 0 to {tri.new_val}, exceeding the "
-                f"{policy.max_tri_increase_pct:.2f}% increase budget"
-            )
-        elif tri.pct_change is not None and tri.pct_change > policy.max_tri_increase_pct:
-            violations.append(
-                f"Triangle count increase {tri.pct_change:.2f}% exceeds budget "
-                f"{policy.max_tri_increase_pct:.2f}%"
-            )
+        for key, label in _TRIANGLE_METRICS:
+            tri = report.metrics[key]
+            if tri.old_val == 0 and tri.new_val > 0:
+                violations.append(
+                    f"{label} count grew from 0 to {tri.new_val}, exceeding the "
+                    f"{policy.max_tri_increase_pct:.2f}% increase budget"
+                )
+                break
+            if tri.pct_change is not None and tri.pct_change > policy.max_tri_increase_pct:
+                violations.append(
+                    f"{label} count increase {tri.pct_change:.2f}% exceeds budget "
+                    f"{policy.max_tri_increase_pct:.2f}%"
+                )
+                break
 
     if policy.max_file_size_increase_pct is not None:
         size = report.metrics["file_size_bytes"]
@@ -91,6 +102,11 @@ def evaluate_policy(report: DiffReport, policy: PolicyConfig) -> list[str]:
         if report.new_asset.total_triangles > policy.max_triangles_abs:
             violations.append(
                 f"Total triangles {report.new_asset.total_triangles} exceeds absolute limit "
+                f"{policy.max_triangles_abs}"
+            )
+        elif report.new_asset.drawn_triangles > policy.max_triangles_abs:
+            violations.append(
+                f"Drawn triangles {report.new_asset.drawn_triangles} exceeds absolute limit "
                 f"{policy.max_triangles_abs}"
             )
 

@@ -70,9 +70,9 @@ def _build_parser() -> argparse.ArgumentParser:
     p_check = sub.add_parser("check", help="Evaluate CI budgets and breaking-change policy gate.")
     p_check.add_argument("old", help="Path to baseline .glb/.gltf file.")
     p_check.add_argument("new", help="Path to updated .glb/.gltf file.")
-    p_check.add_argument("--max-tri-pct", type=float, default=None, help="Max triangle increase %%.")
+    p_check.add_argument("--max-tri-pct", type=float, default=None, help="Max stored or drawn triangle increase %%.")
     p_check.add_argument("--max-size-pct", type=float, default=None, help="Max file size increase %%.")
-    p_check.add_argument("--max-tris", type=int, default=None, help="Max absolute triangle count.")
+    p_check.add_argument("--max-tris", type=int, default=None, help="Max absolute stored or drawn triangle count.")
     p_check.add_argument("--max-bytes", type=int, default=None, help="Max absolute file size bytes.")
     p_check.add_argument(
         "--fail-on-warning",
@@ -197,7 +197,10 @@ def _cmd_check(args: argparse.Namespace) -> int:
 
 
 def _cmd_textconv(args: argparse.Namespace) -> int:
-    asset = parse_asset(args.asset)
+    # Git hands textconv a lone temporary copy of a committed .gltf, without
+    # its .bin or images. Never load those, so both sides of a git diff are
+    # described the same way and a missing file cannot abort the diff.
+    asset = parse_asset(args.asset, load_external=False)
     sys.stdout.write(asset.to_textconv())
     return 0
 

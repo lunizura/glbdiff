@@ -65,7 +65,8 @@ To Git, a `.glb` is an opaque binary blob (`Binary files a/hero.glb and b/hero.g
 | `MORPH_TARGETS_DROPPED` | `BREAKING` | Morph target count decreased on a matching mesh |
 | `MESH_REMOVED` | `BREAKING` | Named mesh removed from asset |
 | `MATERIAL_ALPHA_MODE_CHANGED` | `WARNING` | Matching material changed `alphaMode` (e.g. `OPAQUE` -> `BLEND`) |
-| `TRIANGLE_SPIKE` | `WARNING` | Total triangles increased by `> 20.0%` |
+| `TRIANGLE_SPIKE` | `WARNING` | Stored or drawn triangles increased by `> 20.0%` |
+| `MESH_DATA_CHANGED` | `INFO` (`WARNING` in strict) | Vertex attributes, indices or morph deltas edited with the same counts |
 | `TEXTURE_MEMORY_SPIKE` | `WARNING` | Embedded texture bytes increased by `> 25.0%` |
 | `ASSET_OPTIMIZED` | `INFO` | Triangles or file size decreased by `>= 5.0%` with zero `BREAKING` findings |
 | `MESH_RENAMED` / `ANIMATION_CLIP_RENAMED` / `NODE_RENAMED` | `WARNING` (`BREAKING` in strict) | Same geometry/channels/transform under a new name |
@@ -130,6 +131,8 @@ git config diff.glb.textconv "glbdiff textconv"
 git diff HEAD~1 -- assets/character.glb
 ```
 
+Git passes `textconv` only the `.gltf` itself, so external `.bin` and image files are not read there: you get counts and declared bounds. Use `glbdiff diff` to compare their contents.
+
 ---
 
 ## GitHub Actions CI Budget Gate
@@ -147,6 +150,8 @@ Exit codes for `glbdiff check`:
 - `0`: All policy checks passed.
 - `1`: One or more policy violations (breaking changes or budget exceeded).
 - `2`: Invalid GLB/glTF input, path-traversal error, or invalid threshold configuration.
+
+`--max-tris` and `--max-tri-pct` check both stored triangles and drawn triangles (a mesh used by 500 nodes is drawn 500 times).
 
 Percentage budgets also fail when the baseline is zero (0 → 100k triangles is not "n/a"). Additional caps: `--max-texture-bytes`, `--max-vram-bytes`, `--max-vertices`.
 
