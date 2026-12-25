@@ -8,10 +8,12 @@ import math
 import struct
 import sys
 import urllib.parse
+from collections.abc import Callable
 from pathlib import Path, PureWindowsPath
 from typing import Any
 
-from glbdiff.errors import GlbParseError
+from glbdiff.errors import GitLfsPointerError, GlbParseError
+from glbdiff.lfs import parse_lfs_pointer
 from glbdiff.math3d import (
     IDENTITY_MAT4,
     mat4_from_trs,
@@ -245,6 +247,22 @@ def _resolve_external_path(base_dir: Path, uri: str) -> Path:
     return target
 
 
+def relative_external_path(uri: str) -> str:
+    """Validated POSIX path of *uri* relative to its .gltf, without
+    touching the file system."""
+    base = Path("/__glbdiff_no_such_folder__")
+    return _resolve_external_path(base, uri).relative_to(base.resolve()).as_posix()
+
+
+def _reject_lfs_pointer(raw: bytes, name: str) -> None:
+    pointer = parse_lfs_pointer(raw)
+    if pointer is not None:
+        raise GitLfsPointerError(
+            f"'{name}' is a Git LFS pointer, not the real file "
+            f"({pointer.size} bytes, not downloaded). Run: git lfs pull"
+        )
+
+
 def _read_external(base_dir: Path, uri: str, *, limit: int | None, what: str) -> bytes:
     """Read an external resource, at most *limit* bytes (never the whole
     file when only a declared prefix is needed)."""
@@ -252,6 +270,8 @@ def _read_external(base_dir: Path, uri: str, *, limit: int | None, what: str) ->
     cap = MAX_EXTERNAL_BYTES if limit is None else min(limit, MAX_EXTERNAL_BYTES)
     try:
         with target.open("rb") as fh:
+            _reject_lfs_pointer(fh.read(1024), uri)
+            fh.seek(0)
             data = fh.read(cap + 1)
     except OSError as exc:
         raise _fail(f"Failed to read external resource '{uri}': {exc}") from exc
@@ -990,6 +1010,33 @@ def parse_asset(
         raw = p.read_bytes()
     except OSError as exc:
         raise _fail(f"Cannot read asset '{p}': {exc}") from exc
+    base_dir = p.parent.resolve()
+
+    def read_external(uri: str, limit: int | None, what: str) -> bytes:
+        return _read_external(base_dir, uri, limit=limit, what=what)
+
+    return parse_asset_bytes(
+        raw,
+        str(p),
+        read_external=read_external if load_external else None,
+        max_wireframe_edges_per_mesh=max_wireframe_edges_per_mesh,
+    )
+
+
+def parse_asset_bytes(
+    raw: bytes,
+    source_name: str,
+    *,
+    read_external: Callable[[str, int | None, str], bytes] | None = None,
+    max_wireframe_edges_per_mesh: int = 800,
+) -> AssetSummary:
+    """Parse asset content that is already in memory.
+
+    *source_name* labels the result, and its suffix helps pick the container.
+    ``read_external(uri, limit, what)`` supplies external buffers/images;
+    without it they are skipped as in ``parse_asset(load_external=False)``.
+    """
+    _reject_lfs_pointer(raw, source_name)
     file_size = len(raw)
     warnings: list[str] = []
 
@@ -1000,7 +1047,7 @@ def parse_asset(
     glb_bin_chunk: bytes | None = None
     doc: Any = None
 
-    if (file_size >= 4 and raw[:4] == b"glTF") or p.suffix.lower() == ".glb":
+    if (file_size >= 4 and raw[:4] == b"glTF") or source_name.lower().endswith(".glb"):
         container_format = "glb"
         if file_size < 20:
             raise _fail("GLB file too small (< 20 bytes)")
@@ -1077,7 +1124,6 @@ def parse_asset(
     if "EXT_meshopt_compression" in extensions_required:
         warn("Meshopt-compressed buffers: counts and declared bounds only, no wireframe")
 
-    base_dir = p.parent.resolve()
     buffers: list[bytes] = []
     unloaded_buffers: set[int] = set()
     total_buffer_bytes = 0
@@ -1105,7 +1151,7 @@ def parse_asset(
             if len(data) < byte_len:
                 raise _fail(f"Data-URI buffer {idx} shorter than declared byteLength")
             buffers.append(data[:byte_len])
-        elif isinstance(uri, str) and not load_external:
+        elif isinstance(uri, str) and read_external is None:
             warn(
                 f"External buffer '{uri}' not loaded; "
                 "counts and declared bounds only"
@@ -1113,7 +1159,7 @@ def parse_asset(
             unloaded_buffers.add(idx)
             buffers.append(b"")
         elif isinstance(uri, str):
-            data = _read_external(base_dir, uri, limit=byte_len, what="buffer")
+            data = read_external(uri, byte_len, "buffer")
             if len(data) < byte_len:
                 raise _fail(f"External buffer {idx} shorter than declared byteLength")
             buffers.append(data[:byte_len])
@@ -1143,10 +1189,10 @@ def parse_asset(
         if isinstance(uri, str):
             if uri.startswith("data:"):
                 return _decode_data_uri(uri, MAX_IMAGE_BYTES)
-            if not load_external:
+            if read_external is None:
                 warn(f"External image '{uri}' not loaded")
                 return b""
-            return _read_external(base_dir, uri, limit=None, what="image")
+            return read_external(uri, None, "image")
         if uri is not None:
             raise _fail(f"images[{img_idx}].uri must be a string")
         return b""
@@ -1896,7 +1942,7 @@ def parse_asset(
         )
 
     return AssetSummary(
-        path=str(p),
+        path=source_name,
         container_format=container_format,  # type: ignore[arg-type]
         file_size_bytes=file_size,
         generator=generator,

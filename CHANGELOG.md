@@ -2,7 +2,20 @@
 
 ## Unreleased
 
+### Added
+
+- Compare Git versions directly: `diff`, `check`, `html` and `summary` accept
+  `REV:path` (for example `HEAD~1:models/hero.glb`) for either asset. A
+  `.gltf` takes its `.bin` and images from the same revision.
+- `--allow-new` treats a file missing from the old revision as a newly added
+  asset. Absolute caps still apply; percentage budgets do not.
+- Git LFS: versions stored in LFS are read from the local LFS cache.
+
 ### Fixed
+
+- A Git LFS pointer is now named as such, with the command that downloads the
+  file, instead of "Invalid GLB magic header". `textconv` prints the pointer,
+  so `git diff` no longer aborts on it.
 
 - Edits to UVs, normals, tangents, vertex colours, skin weights/joints and
   morph deltas that keep the same counts were reported as "no changes". They

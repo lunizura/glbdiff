@@ -9,6 +9,18 @@ class GlbParseError(GlbDiffError):
     """Raised on malformed, truncated, or unsafe .glb/.gltf files."""
 
 
+class GitLfsPointerError(GlbParseError):
+    """Raised when a file is a Git LFS pointer instead of the real content."""
+
+
+class GitSourceError(GlbDiffError):
+    """Raised when an asset cannot be read from a Git revision."""
+
+
+class MissingInRevisionError(GitSourceError):
+    """Raised when a valid Git revision does not contain the file."""
+
+
 class PolicyConfigError(GlbDiffError):
     """Raised on invalid CI budget threshold parameters."""
 
